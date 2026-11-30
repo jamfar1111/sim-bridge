@@ -52,6 +52,20 @@ final class BleCentral: NSObject {
 
     var isConnected: Bool { transport != "none" && peripheral?.state == .connected }
 
+    /// Bluetooth state as a plain string for Dart (`LinkState` mapping): "on" | "poweredOff" |
+    /// "unauthorized" | "unsupported" | "unknown". `.resetting` reports as "unknown": it is transient
+    /// and Dart re-asks once the state settles.
+    var bluetoothState: String {
+        switch central.state {
+        case .poweredOn: return "on"
+        case .poweredOff: return "poweredOff"
+        case .unauthorized: return "unauthorized"
+        case .unsupported: return "unsupported"
+        case .unknown, .resetting: return "unknown"
+        @unknown default: return "unknown"
+        }
+    }
+
     override init() {
         super.init()
         central = CBCentralManager(

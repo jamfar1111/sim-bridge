@@ -58,12 +58,60 @@
 export class SignalRoom {
   constructor(state) {
     this.state = state;
+    // Durable storage (finding C1): these used to live only in
+    // memory, so a Durable Object eviction — which Cloudflare does
+    // whenever the room goes idle — silently dropped in-flight
+    // offers. They are now persisted in the Durable Object's
+    // SQLite storage (`new_sqlite_classes` in wrangler.toml) and
+    // restored here, so an eviction loses nothing.
     this.messages = []; // {id, at, message}
     this.nextId = 1;
     // Rate limiting (finding N6): POST timestamps in the last
     // minute, per room. The Worker cannot verify the HMAC, so this
     // is the only flood protection it can offer.
     this.postedAt = [];
+
+    const sql = state.storage.sql;
+    sql.exec(
+      'CREATE TABLE IF NOT EXISTS messages (' +
+        'id INTEGER PRIMARY KEY, at INTEGER NOT NULL, ' +
+        'message TEXT NOT NULL)',
+    );
+    sql.exec(
+      'CREATE TABLE IF NOT EXISTS meta (' +
+        'key TEXT PRIMARY KEY, value INTEGER NOT NULL)',
+    );
+    // `at` is not the key: several POSTs can land in the same
+    // millisecond, and a duplicate key would fail the insert.
+    sql.exec(
+      'CREATE TABLE IF NOT EXISTS posts (' +
+        'id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL)',
+    );
+    for (const row of sql
+      .exec('SELECT id, at, message FROM messages ORDER BY id')
+      .toArray()) {
+      this.messages.push({
+        id: row.id,
+        at: row.at,
+        message: JSON.parse(row.message),
+      });
+    }
+    const nextRows = sql
+      .exec("SELECT value FROM meta WHERE key = 'nextId'")
+      .toArray();
+    if (nextRows.length > 0) this.nextId = nextRows[0].value;
+    for (const row of sql.exec('SELECT at FROM posts ORDER BY at').toArray()) {
+      this.postedAt.push(row.at);
+    }
+  }
+
+  // Drops messages older than the 10-minute TTL, in memory and in
+  // storage. Callers run this before applying the 100-message cap,
+  // so an expired message can never evict a live one.
+  _pruneExpired(now) {
+    const cutoff = now - 10 * 60 * 1000;
+    this.state.storage.sql.exec('DELETE FROM messages WHERE at < ?', cutoff);
+    this.messages = this.messages.filter((m) => m.at >= cutoff);
   }
 
   async fetch(request) {
@@ -74,25 +122,57 @@ export class SignalRoom {
       if (this.postedAt.length >= 60) {
         return json({ error: "rate limited" }, 429);
       }
-      const body = await request.json();
+      let body;
+      try {
+        body = await request.json();
+      } catch (_) {
+        // Malformed JSON: a 400, not an uncaught 500.
+        return json({ error: "bad json" }, 400);
+      }
       if (typeof body?.message !== "object" || body.message === null) {
         return json({ error: "bad message" }, 400);
       }
       this.postedAt.push(now);
+      const sql = this.state.storage.sql;
+      sql.exec('INSERT INTO posts (at) VALUES (?)', now);
+      sql.exec('DELETE FROM posts WHERE at < ?', now - 60 * 1000);
+      // Expired messages go first, so the cap below only ever
+      // drops live messages when the room is genuinely full.
+      this._pruneExpired(now);
+      const id = this.nextId++;
+      sql.exec(
+        'INSERT INTO messages (id, at, message) VALUES (?, ?, ?)',
+        id,
+        now,
+        JSON.stringify(body.message),
+      );
+      sql.exec(
+        "INSERT INTO meta (key, value) VALUES ('nextId', ?) " +
+          'ON CONFLICT(key) DO UPDATE SET value = excluded.value',
+        this.nextId,
+      );
       this.messages.push({
-        id: this.nextId++,
+        id,
         at: now,
         message: body.message,
       });
       if (this.messages.length > 100) {
-        this.messages.splice(0, this.messages.length - 100);
+        const overflow = this.messages.length - 100;
+        const dropped = this.messages.slice(0, overflow);
+        sql.exec(
+          'DELETE FROM messages WHERE id IN (' +
+            dropped.map(() => '?').join(',') +
+            ')',
+          ...dropped.map((m) => m.id),
+        );
+        this.messages.splice(0, overflow);
       }
       return json({ ok: true });
     }
     if (request.method === "GET" && url.pathname === "/signal") {
       const since = Number(url.searchParams.get("since") || "0");
       const now = Date.now();
-      this.messages = this.messages.filter((m) => now - m.at < 10 * 60 * 1000);
+      this._pruneExpired(now);
       const fresh = this.messages.filter((m) => m.id > since);
       return json({
         messages: fresh.map((m) => m.message),

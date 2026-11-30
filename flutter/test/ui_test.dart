@@ -96,6 +96,10 @@ class _FakeAudioSink implements ClientAudioSink {
           {required int codec,
           required int seq,
           required List<int> payload}) async {}
+
+  @override
+  Future<List<String>> supportedCodecs() async =>
+      const ['opus', 'pcmu'];
 }
 
 /// Drags the Link tab's list until [finder]'s centre is inside the
@@ -354,8 +358,11 @@ void main() {
       await tester.tap(find.byKey(const ValueKey('pairing-submit')));
       await tester.pump();
       expect(model.isPaired, isTrue);
-      expect(find.text('جفت‌سازی انجام شد'), findsOneWidget);
+      // Finding B1: the success notice fires only when the
+      // (simulated) handshake completes, not at the tap.
+      expect(find.text('جفت‌سازی انجام شد'), findsNothing);
       await tester.pump(const Duration(milliseconds: 1500));
+      expect(find.text('جفت‌سازی انجام شد'), findsOneWidget);
       expect(model.linkState, LinkState.connected);
       await drain(tester); // the notice timer (1.6 s)
     });
@@ -558,8 +565,11 @@ void main() {
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 300));
       expect(model.isPaired, isTrue);
-      expect(find.text('جفت‌سازی انجام شد'), findsOneWidget);
+      // Finding B1: the success notice fires only when the
+      // (simulated) handshake completes, not at the scan.
+      expect(find.text('جفت‌سازی انجام شد'), findsNothing);
       await tester.pump(const Duration(milliseconds: 1500));
+      expect(find.text('جفت‌سازی انجام شد'), findsOneWidget);
       await drain(tester); // the notice + pairing timers
     });
 

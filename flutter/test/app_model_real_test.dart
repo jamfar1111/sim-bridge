@@ -3,12 +3,36 @@
 // (iOS) — never the demo simulation — with real pairing, optimistic
 // SMS, and reconnect. The peer is a real Hub over FakeTransport
 // (see ClientHarness in client_test.dart).
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:sim_bridge/src/link/link.dart';
 import 'package:sim_bridge/src/protocol/protocol.dart';
 import 'package:sim_bridge/src/ui/app_model.dart';
 
-import 'client_test.dart' show ClientHarness;
+import 'client_test.dart' show ClientHarness, FakeClientAudioSink;
 import 'link_test.dart' show waitFor;
+
+/// A client whose Bluetooth state is scripted, for the link-loss
+/// mapping test (finding U3): the real query goes through the BLE
+/// transport, which the fake transports in these tests never are.
+class _ScriptedBtClient extends LinkClient {
+  _ScriptedBtClient({this.btState, this.btThrows = false})
+      : super(
+          transportFactory: () async =>
+              throw StateError('no transport'),
+          ownKey: P256.generate(),
+          audioSink: FakeClientAudioSink(),
+        );
+
+  final String? btState;
+  final bool btThrows;
+
+  @override
+  Future<String?> bluetoothState() async {
+    if (btThrows) throw MissingPluginException('bluetoothState');
+    return btState;
+  }
+}
 
 void main() {
   group('AppModel real mode', () {
@@ -37,11 +61,150 @@ void main() {
     test('real pairing: QR code → link up, model paired', () async {
       final code = PairingCode(h.hubKeys.publicEncoded, h.token, 'Android');
       model.pair(code);
-      expect(model.linkState, LinkState.connecting);
+      // Finding B1: pairing is NOT reported until the handshake
+      // completes — no optimistic isPaired, no success notice yet.
+      expect(model.isPaired, isFalse);
+      expect(model.isPairing, isTrue);
+      expect(model.linkState, LinkState.handshaking);
+      expect(model.notice, isNull);
       await waitFor(() => h.client.isConnected);
       await waitFor(() => model.isPaired && model.linkState.isConnected);
+      expect(model.isPairing, isFalse);
+      expect(model.notice, 'جفت‌سازی انجام شد');
       expect(model.peerName, 'Android');
       expect(h.hub.conns.length, 1);
+    });
+
+    test('pairing failure resets to unpaired with a retryable error (B1)',
+        () async {
+      // A short timeout and a wrong token: an expired code (5-minute
+      // TTL) looks exactly like this — the Hub rejects every HELLO.
+      final h2 = ClientHarness.open(
+        pairingTimeout: const Duration(milliseconds: 500),
+      );
+      final model2 = AppModel.real();
+      h2.client.onPaired = () {
+        model2.setPaired(h2.client.peerName ?? 'Android');
+      };
+      h2.client.onUnpaired = () {
+        model2.setUnpaired();
+      };
+      model2.attachClient(h2.client);
+      model2.pair(PairingCode(
+        h2.hubKeys.publicEncoded,
+        P256.randomNonce(),
+        'Android',
+      ));
+      expect(model2.isPaired, isFalse);
+      expect(model2.isPairing, isTrue);
+      await waitFor(() => model2.lastError != null);
+      expect(model2.isPaired, isFalse);
+      expect(model2.isPairing, isFalse);
+      expect(model2.linkState, LinkState.unpaired);
+      expect(model2.lastError, contains('جفت‌سازی انجام نشد'));
+      // Not stuck: a fresh code can be tried right away.
+      expect(model2.isPairing, isFalse);
+      model2.dispose();
+      h2.close();
+    });
+
+    test('call actions fail with a Persian error when the link is down (P3)',
+        () async {
+      // Client attached but never paired: no connection at all.
+      model.answerCall('c1');
+      expect(model.lastError, contains('پیوند برقرار نیست'));
+      model.dismissError();
+      model.rejectCall('c1');
+      expect(model.lastError, contains('پیوند برقرار نیست'));
+      model.dismissError();
+      model.endCall('c1');
+      expect(model.lastError, contains('پیوند برقرار نیست'));
+      model.dismissError();
+      model.holdCall('c1', true);
+      expect(model.lastError, contains('پیوند برقرار نیست'));
+      model.dismissError();
+      model.takeCall('c1');
+      expect(model.lastError, contains('پیوند برقرار نیست'));
+      model.dismissError();
+    });
+
+    test('link loss maps the Bluetooth state instead of connecting (U3)',
+        () async {
+      final cases = <String?, LinkState>{
+        'poweredOff': LinkState.poweredOff,
+        'unauthorized': LinkState.unauthorized,
+        'on': LinkState.connecting,
+        'unknown': LinkState.connecting,
+        null: LinkState.connecting,
+      };
+      for (final entry in cases.entries) {
+        final client = _ScriptedBtClient(btState: entry.key);
+        final m = AppModel.real();
+        m.attachClient(client);
+        m.applyLinkLost();
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+        expect(m.linkState, entry.value,
+            reason: 'bluetoothState=${entry.key}');
+        m.dispose();
+      }
+      // A missing native method (MissingPluginException: the Swift
+      // side is not there yet) falls back to connecting, not a crash.
+      final throwing = _ScriptedBtClient(btThrows: true);
+      final m = AppModel.real();
+      m.attachClient(throwing);
+      m.applyLinkLost();
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      expect(m.linkState, LinkState.connecting);
+      m.dispose();
+    });
+
+    test('a failing CallKit never crashes the client or the model (I3)',
+        () async {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      // The CallKit methods channel has NO handler (the native side
+      // is gone): every CallKit call throws MissingPluginException.
+      // The event channel is mocked so the bridge can listen.
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(
+        const MethodChannel('com.simbridge/callkit/events'),
+        (call) async => null,
+      );
+      try {
+        final h2 = ClientHarness.open();
+        final model2 = AppModel.real();
+        final kit = CallKitBridge();
+        h2.client.onPaired = () {
+          model2.setPaired(h2.client.peerName ?? 'Android');
+        };
+        model2.attachClient(h2.client, callKit: kit);
+        await h2.pair();
+        h2.hub.onCall(const CallInfo(
+          cid: 'c1',
+          num: '+989121234567',
+          state: 'ringing',
+          dir: 'in',
+          hold: true,
+        ));
+        await waitFor(() => model2.callScreen != null);
+        // Incoming call state is mirrored to CallKit (client
+        // helper) and the answer is mirrored too (model helper):
+        // both throw, both must be swallowed, and the call must
+        // still go through the link.
+        model2.answerCall('c1');
+        await waitFor(() => h2.data.answered.isNotEmpty);
+        expect(h2.data.answered.single, 'c1');
+        expect(model2.lastError, isNull);
+        expect(h2.client.isConnected, isTrue);
+        await Future<void>.delayed(const Duration(milliseconds: 200));
+        model2.dispose();
+        h2.close();
+      } finally {
+        messenger.setMockMethodCallHandler(
+          const MethodChannel('com.simbridge/callkit/events'),
+          null,
+        );
+      }
     });
 
     test('sync applies SMS, calls and contacts to the model', () async {
@@ -281,6 +444,45 @@ void main() {
       model.applyStatus({'device': 'Galaxy A52', 'battery': 55});
       expect(model.battery, 55);
       model.dispose();
+    });
+
+    test('flash does not clear lastError (U5)', () {
+      final model = AppModel.real();
+      model.fail('راه‌اندازی پیوند ناموفق بود؛ حالت نمایشی فعال شد.');
+      expect(model.lastError, isNotNull);
+      model.flash('جفت‌سازی انجام شد');
+      expect(model.lastError,
+          'راه‌اندازی پیوند ناموفق بود؛ حالت نمایشی فعال شد.');
+      expect(model.notice, 'جفت‌سازی انجام شد');
+      model.dispose();
+    });
+
+    test('shortTime uses Persian month names and digits (U7)', () {
+      final now = DateTime.now();
+      final todayMs = DateTime(now.year, now.month, now.day, 9, 5)
+          .millisecondsSinceEpoch;
+      expect(shortTime(todayMs), '۰۹:۰۵');
+      final yesterdayMs = DateTime(now.year, now.month, now.day)
+          .subtract(const Duration(days: 1))
+          .add(const Duration(hours: 12))
+          .millisecondsSinceEpoch;
+      expect(shortTime(yesterdayMs), 'دیروز');
+      final oldMs =
+          DateTime(2020, 3, 15, 10, 30).millisecondsSinceEpoch;
+      expect(shortTime(oldMs), '۱۵ مارس');
+      final janMs = DateTime(2020, 1, 2, 8, 0).millisecondsSinceEpoch;
+      expect(shortTime(janMs), '۲ ژانویه');
+    });
+
+    test('formatDuration and liveDuration use Persian digits (U7)', () {
+      expect(formatDuration(95), '۰۱:۳۵');
+      expect(formatDuration(0), '۰۰:۰۰');
+      expect(formatDuration(3600), '۶۰:۰۰');
+      expect(liveDuration(null), '۰۰:۰۰');
+      expect(
+        liveDuration(DateTime.now().subtract(const Duration(seconds: 5))),
+        matches(RegExp(r'^[۰-۹]{2}:[۰-۹]{2}$')),
+      );
     });
   });
 }

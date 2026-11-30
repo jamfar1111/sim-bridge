@@ -150,28 +150,37 @@ class Conversation {
 // formatting helpers
 // ---------------------------------------------------------------------
 
+/// Latin digits → Persian digits (۰-۹), so times and durations
+/// render consistently with the rest of the Persian UI.
+String _faDigits(String s) => s.replaceAllMapped(
+      RegExp('[0-9]'),
+      (m) => '۰۱۲۳۴۵۶۷۸۹'[int.parse(m[0]!)],
+    );
+
 /// Short time for a Unix-millisecond timestamp: today → HH:mm,
-/// yesterday → "دیروز", else day + short month.
+/// yesterday → "دیروز", else day + Persian month name.
 String shortTime(int ms) {
   final d = DateTime.fromMillisecondsSinceEpoch(ms);
   final now = DateTime.now();
   final today = DateTime(now.year, now.month, now.day);
   final day = DateTime(d.year, d.month, d.day);
-  final hh = d.hour.toString().padLeft(2, '0');
-  final mm = d.minute.toString().padLeft(2, '0');
+  final hh = _faDigits(d.hour.toString().padLeft(2, '0'));
+  final mm = _faDigits(d.minute.toString().padLeft(2, '0'));
   if (day == today) return '$hh:$mm';
   if (day == today.subtract(const Duration(days: 1))) return 'دیروز';
+  // Persian names of the Gregorian months (the dates stay
+  // Gregorian — these are not Jalali months).
   const months = [
-    'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
-    'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec',
+    'ژانویه', 'فوریه', 'مارس', 'آوریل', 'مه', 'ژوئن',
+    'ژوئیه', 'اوت', 'سپتامبر', 'اکتبر', 'نوامبر', 'دسامبر',
   ];
-  return '${d.day} ${months[d.month - 1]}';
+  return '${_faDigits(d.day.toString())} ${months[d.month - 1]}';
 }
 
-/// mm:ss for a call duration.
+/// mm:ss for a call duration, in Persian digits.
 String formatDuration(int seconds) {
-  final m = (seconds ~/ 60).toString().padLeft(2, '0');
-  final s = (seconds % 60).toString().padLeft(2, '0');
+  final m = _faDigits((seconds ~/ 60).toString().padLeft(2, '0'));
+  final s = _faDigits((seconds % 60).toString().padLeft(2, '0'));
   return '$m:$s';
 }
 
@@ -300,6 +309,15 @@ class AppModel extends ChangeNotifier implements ClientStore {
   String peerName;
   LinkState linkState;
   String? ownPairingCode;
+
+  /// A real pairing attempt is in flight (finding B1): set by
+  /// [pair], cleared by [setPaired] or [_onPairFailed]. While it
+  /// is set, [isPaired] stays false — pairing is not reported as
+  /// done until the handshake actually completes.
+  bool _pairingInProgress = false;
+
+  /// Whether a real pairing attempt is in flight.
+  bool get isPairing => _pairingInProgress;
 
   /// Sets the pairing QR the Android phone shows (from the link
   /// service's open pairing code, in real mode).
@@ -481,10 +499,13 @@ class AppModel extends ChangeNotifier implements ClientStore {
       }
       if (force) {
         // Drop the locally loaded rows (keep optimistic outbox
-        // copies, id < 0) so deleted rows disappear too.
-        _recents.clear();
-        _contacts.clear();
-        _sms.removeWhere((m) => m.id >= 0);
+        // copies, id < 0) so deleted rows disappear too — but only
+        // for sections whose permission is granted (finding U6):
+        // wiping a denied section would destroy data the reload
+        // cannot read back.
+        if (canCalls) _recents.clear();
+        if (canContacts) _contacts.clear();
+        if (canSms) _sms.removeWhere((m) => m.id >= 0);
       }
       if (canCalls) {
         try {
@@ -851,6 +872,11 @@ class AppModel extends ChangeNotifier implements ClientStore {
   void attachClient(LinkClient client, {CallKitBridge? callKit}) {
     _client = client;
     client.store = this;
+    // Pairing failure (finding B1): the client reports a failed
+    // handshake, the model resets to unpaired with a retryable
+    // error. (Success stays wired by main.dart through
+    // `onPaired` → `setPaired`.)
+    client.onPairFailed = _onPairFailed;
     if (callKit != null) {
       _callKit = callKit;
       client.attachCallKit(callKit);
@@ -865,16 +891,24 @@ class AppModel extends ChangeNotifier implements ClientStore {
 
   /// Called (by main.dart) when the link reports a completed
   /// pairing, or when a stored pairing is resumed at startup.
+  /// When this completes a pairing the user just started, the
+  /// success notice fires here — never at the tap (finding B1):
+  /// a startup resume must stay silent.
   void setPaired(String peer) {
     isPaired = true;
     peerName = peer;
     linkState = LinkState.connected;
+    if (_pairingInProgress) {
+      _pairingInProgress = false;
+      flash('جفت‌سازی انجام شد');
+    }
     notifyListeners();
   }
 
   /// Called (by main.dart) when the user unpairs, or the peer
   /// unpairs us.
   void setUnpaired() {
+    _pairingInProgress = false;
     isPaired = false;
     peerName = 'Android';
     linkState = LinkState.unpaired;
@@ -1185,7 +1219,38 @@ class AppModel extends ChangeNotifier implements ClientStore {
   void applyLinkLost() {
     // The client reconnects on its own; the UI shows "connecting"
     // until it does (unpairing overrides this through setUnpaired).
+    // On iOS over BLE the loss may not be a reconnect at all: ask
+    // the radio first — a powered-off or unauthorized radio shows
+    // that instead (finding U3). The check is async and guarded:
+    // a missing native method, a non-BLE transport, or a state
+    // that moved on meanwhile all leave "connecting" alone.
     linkState = LinkState.connecting;
+    notifyListeners();
+    unawaited(_refreshLinkStateFromBluetooth());
+  }
+
+  Future<void> _refreshLinkStateFromBluetooth() async {
+    final client = _client;
+    if (client == null || demoMode) return;
+    String? state;
+    try {
+      state = await client.bluetoothState();
+    } catch (_) {
+      // A missing native method (or any other failure): fall back
+      // to "connecting" instead of crashing the link-loss path.
+      return;
+    }
+    // A new link (or an unpair) may have landed while we asked:
+    // only overwrite the transient "connecting" state.
+    if (linkState != LinkState.connecting) return;
+    switch (state) {
+      case 'poweredOff':
+        linkState = LinkState.poweredOff;
+      case 'unauthorized':
+        linkState = LinkState.unauthorized;
+      default:
+        return; // 'on' / 'unsupported' / 'unknown' / null.
+    }
     notifyListeners();
   }
 
@@ -1230,7 +1295,9 @@ class AppModel extends ChangeNotifier implements ClientStore {
 
   void flash(String text) {
     notice = text;
-    lastError = null;
+    // Deliberately does NOT clear lastError (finding U5): a flash
+    // is transient (1.6 s), while an error banner — e.g. the
+    // demo-fallback banner — must survive it.
     _noticeTimer?.cancel();
     _noticeTimer = Timer(const Duration(milliseconds: 1600), () {
       notice = null;
@@ -1265,6 +1332,23 @@ class AppModel extends ChangeNotifier implements ClientStore {
     _timers.add(t);
   }
 
+  /// Mirrors a call into CallKit without ever crashing the Dart
+  /// side (finding I3 — same helper as the Hub's and the client's):
+  /// a CallKit failure (missing native method, dead channel) is
+  /// logged, never thrown — the UI must survive it.
+  void _mirrorCallKit(Future<void>? Function() call) {
+    Future<void>? future;
+    try {
+      future = call();
+    } catch (e) {
+      AppLogger.w('callkit', 'mirror failed: $e');
+      return;
+    }
+    unawaited(future?.catchError((Object e) {
+      AppLogger.w('callkit', 'mirror failed: $e');
+    }));
+  }
+
   void dial(String num, {int? sub}) {
     if (num.isEmpty) return;
     final client = _client;
@@ -1275,7 +1359,7 @@ class AppModel extends ChangeNotifier implements ClientStore {
       // CallKit, dial over the link directly.
       final kit = _callKit;
       if (kit != null) {
-        unawaited(kit.startOutgoing(num, sub: sub));
+        _mirrorCallKit(() => kit.startOutgoing(num, sub: sub));
       } else {
         unawaited(client.dial(num, sub: sub).then((result) {
           if (result['ok'] != true) {
@@ -1359,11 +1443,17 @@ class AppModel extends ChangeNotifier implements ClientStore {
   void answerCall(String cid) {
     final client = _client;
     if (client != null && !demoMode) {
+      // Fail fast (finding P3): answering into a dead link must
+      // report the failure, not silently drop the action.
+      if (!client.isConnected) {
+        fail('پیوند برقرار نیست؛ پاسخ به تماس ارسال نشد');
+        return;
+      }
       client.answer(cid);
       // The in-app screen answered: keep the native CallKit screen
       // in sync (user actions in CallKit flow back through the
       // client instead; Dart-initiated commands never echo).
-      unawaited(_callKit?.answer(cid));
+      _mirrorCallKit(() => _callKit?.answer(cid));
       return;
     }
     final data = _data;
@@ -1394,6 +1484,10 @@ class AppModel extends ChangeNotifier implements ClientStore {
   void rejectCall(String cid) {
     final client = _client;
     if (client != null && !demoMode) {
+      if (!client.isConnected) {
+        fail('پیوند برقرار نیست؛ رد تماس ارسال نشد');
+        return;
+      }
       client.reject(cid);
       return;
     }
@@ -1408,8 +1502,12 @@ class AppModel extends ChangeNotifier implements ClientStore {
   void endCall(String cid) {
     final client = _client;
     if (client != null && !demoMode) {
+      if (!client.isConnected) {
+        fail('پیوند برقرار نیست؛ پایان تماس ارسال نشد');
+        return;
+      }
       client.end(cid);
-      unawaited(_callKit?.end(cid));
+      _mirrorCallKit(() => _callKit?.end(cid));
       return;
     }
     final data = _data;
@@ -1456,8 +1554,12 @@ class AppModel extends ChangeNotifier implements ClientStore {
   void holdCall(String cid, bool on) {
     final client = _client;
     if (client != null && !demoMode) {
+      if (!client.isConnected) {
+        fail('پیوند برقرار نیست؛ نگه‌داشتن تماس ارسال نشد');
+        return;
+      }
       client.hold(cid, on);
-      unawaited(_callKit?.setHeld(cid, on));
+      _mirrorCallKit(() => _callKit?.setHeld(cid, on));
       return;
     }
     final data = _data;
@@ -1497,9 +1599,15 @@ class AppModel extends ChangeNotifier implements ClientStore {
     final client = _client;
     if (client != null && !demoMode) {
       // Muting tells the Android phone to mute the injected uplink,
-      // and the native CallKit call to mute its microphone.
+      // and the native CallKit call to mute its microphone. Fail
+      // fast (finding P3) when the link is down: the far end would
+      // never be muted, so the screen must not claim it is.
+      if (!client.isConnected) {
+        fail('پیوند برقرار نیست؛ بی‌صدا کردن ارسال نشد');
+        return;
+      }
       client.mute(screen.uuid, on);
-      unawaited(_callKit?.setMuted(screen.uuid, on));
+      _mirrorCallKit(() => _callKit?.setMuted(screen.uuid, on));
     }
     // On Android the InCallService owns the microphone; the screen
     // state below is all the model tracks there.
@@ -1512,7 +1620,7 @@ class AppModel extends ChangeNotifier implements ClientStore {
     if (screen == null) return;
     final on = !screen.speaker;
     if (_client != null && !demoMode) {
-      unawaited(_callKit?.setSpeaker(on));
+      _mirrorCallKit(() => _callKit?.setSpeaker(on));
     }
     _callScreen = screen.copyWith(speaker: on);
     notifyListeners();
@@ -1523,8 +1631,12 @@ class AppModel extends ChangeNotifier implements ClientStore {
     if (screen == null) return;
     final client = _client;
     if (client != null && !demoMode) {
+      if (!client.isConnected) {
+        fail('پیوند برقرار نیست؛ تن شماره‌گیری ارسال نشد');
+        return;
+      }
       client.dtmf(screen.uuid, digit);
-      unawaited(_callKit?.dtmf(screen.uuid, digit));
+      _mirrorCallKit(() => _callKit?.dtmf(screen.uuid, digit));
       return;
     }
     final data = _data;
@@ -1537,8 +1649,12 @@ class AppModel extends ChangeNotifier implements ClientStore {
   void takeCall(String cid) {
     final client = _client;
     if (client != null && !demoMode) {
+      if (!client.isConnected) {
+        fail('پیوند برقرار نیست؛ انتقال تماس ارسال نشد');
+        return;
+      }
       client.take(cid);
-      unawaited(_callKit?.take(cid));
+      _mirrorCallKit(() => _callKit?.take(cid));
       return;
     }
     // On Android the audio is local by default; there is nothing to
@@ -1711,12 +1827,15 @@ class AppModel extends ChangeNotifier implements ClientStore {
     final client = _client;
     if (client != null && !demoMode) {
       // Real pairing: the QR code's token starts a pair-mode
-      // handshake. Persistence happens in the client's `onPaired`
-      // callback (wired in main.dart); the link state follows the
-      // client's `applyLinkUp` / `applyLinkLost`.
-      isPaired = true;
+      // handshake. Nothing is reported as paired here (finding
+      // B1): `isPaired` stays false and no success notice fires
+      // until the client's `onPaired` callback (wired in main.dart)
+      // reports the completed handshake through [setPaired]. If
+      // the handshake fails, the client's `onPairFailed` resets
+      // the model through [_onPairFailed].
+      _pairingInProgress = true;
       peerName = code.deviceName;
-      linkState = LinkState.connecting;
+      linkState = LinkState.handshaking;
       notifyListeners();
       client.pair(code);
       return;
@@ -1727,8 +1846,27 @@ class AppModel extends ChangeNotifier implements ClientStore {
     notifyListeners();
     _later(const Duration(milliseconds: 1500), () {
       linkState = LinkState.connected;
+      // The simulated handshake completed: only now is the
+      // pairing reported as done (finding B1).
+      flash('جفت‌سازی انجام شد');
       notifyListeners();
     });
+  }
+
+  /// A pairing attempt failed (finding B1): the handshake never
+  /// completed — rejected (e.g. an expired code) or timed out.
+  /// Back to unpaired with a clear error, so the user can retry
+  /// with a fresh code. Ignored when no pairing is in flight (the
+  /// user already unpaired, or success already landed).
+  void _onPairFailed(String reason) {
+    if (!_pairingInProgress) return;
+    AppLogger.w('app', 'pairing failed: $reason');
+    _pairingInProgress = false;
+    isPaired = false;
+    peerName = 'Android';
+    linkState = LinkState.unpaired;
+    fail('جفت‌سازی انجام نشد. کد تازه‌ای بگیرید و دوباره تلاش کنید.');
+    notifyListeners();
   }
 
   void unpair() {

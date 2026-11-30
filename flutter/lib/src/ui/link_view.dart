@@ -671,16 +671,40 @@ class _PairingCard extends StatelessWidget {
               children: [
                 FilledButton(
                   key: const ValueKey('pairing-submit'),
-                  onPressed: () {
-                    final code = PairingCode.parse(codeController.text);
-                    if (code == null) {
-                      model.fail('کد جفت‌سازی معتبر نیست');
-                      return;
-                    }
-                    model.pair(code);
-                    model.flash('جفت‌سازی انجام شد');
-                  },
-                  child: const Text('جفت کردن'),
+                  // While a handshake is in flight the button is
+                  // disabled (finding B1): a second tap must not
+                  // start a competing pairing attempt.
+                  onPressed: model.isPairing
+                      ? null
+                      : () {
+                          final code =
+                              PairingCode.parse(codeController.text);
+                          if (code == null) {
+                            model.fail('کد جفت‌سازی معتبر نیست');
+                            return;
+                          }
+                          model.pair(code);
+                          // No success notice here (finding B1): the model
+                          // flashes 'جفت‌سازی انجام شد' only when the
+                          // handshake actually completes, or reports the
+                          // failure so the user can retry.
+                        },
+                  child: model.isPairing
+                      ? const Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            SizedBox(
+                              width: 16,
+                              height: 16,
+                              child: CircularProgressIndicator(
+                                strokeWidth: 2,
+                              ),
+                            ),
+                            SizedBox(width: 8),
+                            Text('در حال جفت‌سازی…'),
+                          ],
+                        )
+                      : const Text('جفت کردن'),
                 ),
                 const SizedBox(width: 8),
                 // Camera QR scanner (finding N2): scan the Android
@@ -689,26 +713,28 @@ class _PairingCard extends StatelessWidget {
                   key: const ValueKey('pairing-scan'),
                   icon: const Icon(Icons.qr_code_scanner),
                   label: const Text('اسکن کد QR'),
-                  onPressed: () async {
-                    final code = await Navigator.of(context)
-                        .push<String>(
-                      MaterialPageRoute(
-                        builder: (_) => QrScannerView(
-                          onCode: (value) =>
-                              Navigator.of(context).pop(value),
-                          scannerBuilder: model.qrScannerBuilder,
-                        ),
-                      ),
-                    );
-                    if (code == null) return;
-                    final parsed = PairingCode.parse(code);
-                    if (parsed == null) {
-                      model.fail('کد جفت‌سازی معتبر نیست');
-                      return;
-                    }
-                    model.pair(parsed);
-                    model.flash('جفت‌سازی انجام شد');
-                  },
+                  onPressed: model.isPairing
+                      ? null
+                      : () async {
+                          final code = await Navigator.of(context)
+                              .push<String>(
+                            MaterialPageRoute(
+                              builder: (_) => QrScannerView(
+                                onCode: (value) =>
+                                    Navigator.of(context).pop(value),
+                                scannerBuilder: model.qrScannerBuilder,
+                              ),
+                            ),
+                          );
+                          if (code == null) return;
+                          final parsed = PairingCode.parse(code);
+                          if (parsed == null) {
+                            model.fail('کد جفت‌سازی معتبر نیست');
+                            return;
+                          }
+                          model.pair(parsed);
+                          // No success notice here (finding B1): see above.
+                        },
                 ),
               ],
             ),

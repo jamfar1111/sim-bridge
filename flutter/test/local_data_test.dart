@@ -121,6 +121,53 @@ void main() {
       expect(model.recents.map((c) => c.id), [2]);
     });
 
+    test('force reload keeps sections whose permission is denied (U6)',
+        () async {
+      h.data.calls.add(const CallEntry(
+        id: 1,
+        num: '+989121234567',
+        date: 1000,
+        dur: 0,
+        type: 1,
+      ));
+      h.data.sms.add(const Sms(
+        id: 1,
+        thread: 5,
+        addr: '+989121234567',
+        body: 'سلام',
+        date: 1000,
+        box: 1,
+        read: false,
+      ));
+      model.attachHub(h.hub);
+      await model.loadLocalData();
+      expect(model.recents.length, 1);
+      expect(model.sms.length, 1);
+      // The SMS permission is revoked afterwards: a forced reload
+      // must not wipe the SMS the reload cannot read back, while
+      // the still-permitted sections reload (and drop deleted rows).
+      final denied = makeSetup(
+        permissions: FakeSetupPermissions(
+          initiallyDenied: {ph.Permission.sms},
+        ),
+      );
+      model.attachSetup(denied);
+      h.data.calls.removeWhere((c) => c.id == 1);
+      h.data.sms.add(const Sms(
+        id: 2,
+        thread: 5,
+        addr: '+989121234567',
+        body: 'جواب',
+        date: 2000,
+        box: 1,
+        read: false,
+      ));
+      await model.refreshLocalData();
+      expect(model.recents, isEmpty);
+      expect(model.sms.map((m) => m.id), [1]);
+      expect(model.sms.single.body, 'سلام');
+    });
+
     test('load waits for permissions, then runs on grant', () async {
       TestWidgetsFlutterBinding.ensureInitialized();
       mockSetupChannels(

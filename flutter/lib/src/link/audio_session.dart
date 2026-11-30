@@ -28,6 +28,7 @@ import 'dart:async';
 
 import '../protocol/audio.dart';
 import '../protocol/messages.dart';
+import 'ble_transport.dart';
 import 'channels.dart';
 import 'connection.dart';
 
@@ -270,7 +271,7 @@ class AudioSession {
           // Already flowing to the right client: keep the mic muted
           // and the link fast.
           _muteLocalMic(true);
-          _tune(t.transport.address, high: true);
+          _tune(t, high: true);
         } else if (_started) {
           await _retarget(t);
         } else {
@@ -328,7 +329,7 @@ class AudioSession {
       'bitrate': codecName == 'opus' ? 32000 : 64000,
     }));
     _muteLocalMic(true);
-    _tune(c.transport.address, high: true);
+    _tune(c, high: true);
   }
 
   /// Moves running call audio to another client; the helper (and the
@@ -343,7 +344,7 @@ class AudioSession {
     uplinkMuted = false;
     _announcedTarget = c;
     old?.sendUrgent(const Message(MessageType.audioStop));
-    if (old != null) _tune(old.transport.address, high: false);
+    if (old != null) _tune(old, high: false);
     c.sendUrgent(Message(MessageType.audioStart, b: {
       'codec': codecName,
       'rate': _rateFor(codecName),
@@ -351,7 +352,7 @@ class AudioSession {
       'up': true,
       'bitrate': codecName == 'opus' ? 32000 : 64000,
     }));
-    _tune(c.transport.address, high: true);
+    _tune(c, high: true);
   }
 
   Future<void> _stopNative({required bool sendStop}) async {
@@ -368,7 +369,7 @@ class AudioSession {
     codec = null;
     _announcedTarget = null;
     _muteLocalMic(false);
-    if (t != null) _tune(t.transport.address, high: false);
+    if (t != null) _tune(t, high: false);
   }
 
   /// While bridged, only the peer's microphone may reach the call:
@@ -378,9 +379,12 @@ class AudioSession {
   }
 
   /// Asks the link for high connection priority / 2M PHY while a
-  /// call runs (peripheral side).
-  void _tune(String address, {required bool high}) {
-    unawaited(ble?.tune(address, high: high).catchError((_) {}));
+  /// call runs (peripheral side). BLE only: a WebRTC (or TCP)
+  /// session has no LE link to tune, and its address is the
+  /// signalling room id, not a BLE address (finding P1).
+  void _tune(LinkConnection c, {required bool high}) {
+    if (!transportIsBle(c.transport)) return;
+    unawaited(ble?.tune(c.transport.address, high: high).catchError((_) {}));
   }
 
   /// Downlink PCM from the helper: encode and send to the owner.

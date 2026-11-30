@@ -21,6 +21,26 @@ import 'transport.dart';
 /// The BLE service the peripheral advertises (protocol §1).
 const String bleServiceUuid = '5ABF5C3C-2BF1-4B1C-9E8E-5D153F835BD5';
 
+/// Whether [transport] is a BLE link (finding P1).
+///
+/// Only BLE transports take the LE lifecycle calls (`setLinked` /
+/// `holdLe` / `releaseLe` / `pulseLe` / `tune` / `wake`): a WebRTC
+/// transport's address is the 64-hex signalling room id, not a BLE
+/// address, so those calls with it are meaningless.
+///
+/// A [FakeTransport] stands in for the real link in tests, which is
+/// the BLE link unless the test says otherwise (see
+/// [FakeTransport.isBle] — pass `isBle: false` to model a far-mode
+/// transport). WebRTC and TCP transports are not BLE.
+///
+/// A top-level function rather than a member of [Transport]:
+/// every transport class uses `implements Transport`, so a member
+/// with a default body would still have to be re-implemented by
+/// each of them (including the test-only ones).
+bool transportIsBle(Transport transport) =>
+    transport is BleTransport ||
+    (transport is FakeTransport && transport.isBle);
+
 class BleTransport implements Transport {
   BleTransport(
     this.link, {

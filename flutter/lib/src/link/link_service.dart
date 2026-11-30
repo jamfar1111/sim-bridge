@@ -134,6 +134,10 @@ class AndroidLinkService {
     };
     hub.onSessionUp = (c) {
       AppLogger.i('link', 'session up (${c.transport.address})');
+      // LE lifecycle only: a WebRTC session's address is the 64-hex
+      // signalling room id, not a BLE address, so `setLinked` /
+      // `holdLe` with it are meaningless (finding P1).
+      if (!transportIsBle(c.transport)) return;
       final address = c.transport.address;
       if (address.isNotEmpty) {
         _pairedAddress = address;
@@ -143,6 +147,9 @@ class AndroidLinkService {
     };
     hub.onSessionDown = (c) {
       AppLogger.i('link', 'session down (${c.transport.address})');
+      // LE lifecycle only (finding P1): a far-mode session ending
+      // must not release, unlink or pulse the BLE link.
+      if (!transportIsBle(c.transport)) return;
       final address = c.transport.address;
       if (address.isNotEmpty) {
         unawaited(ble.releaseLe(address));
@@ -153,6 +160,9 @@ class AndroidLinkService {
       }
     };
     hub.onWake = (c) {
+      // A BLE wake notification only (finding P1): there is no
+      // wake over a WebRTC data channel.
+      if (!transportIsBle(c.transport)) return;
       final address = c.transport.address;
       if (address.isNotEmpty) {
         unawaited(ble.wake(address));
@@ -344,7 +354,11 @@ class AndroidLinkService {
   }
 
   /// One steady LE pulse, when paired with no session and no LE
-  /// link open (LinkPolicy.pulseLeLink).
+  /// link open (LinkPolicy.pulseLeLink). [_pairedAddress] is a BLE
+  /// address by construction: it is only set from a BLE session
+  /// (see `onSessionUp` above, guarded by `transportIsBle`) or a BLE
+  /// `connected` event — never from a WebRTC session, whose
+  /// address is the signalling room id (finding P1).
   void _pulse() {
     final address = _pairedAddress;
     if (!keyStore.isPaired || address == null || address.isEmpty) return;

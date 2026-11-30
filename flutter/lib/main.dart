@@ -251,6 +251,15 @@ Future<void> _wireAndroid(AppModel model) async {
   if (model.transportMode == 'webrtc') {
     unawaited(service.startWebrtcListening());
   }
-  // The pairing QR the Link tab shows.
-  await model.refreshPairingCode();
+  // The pairing QR the Link tab shows. Non-critical, like the
+  // WebRTC settings above: the link is already up, so a failure
+  // here (e.g. secure storage throwing) must not drop the app
+  // into demo mode — the Link tab just shows no code until the
+  // user retries (finding U4).
+  try {
+    await model.refreshPairingCode();
+  } catch (e, s) {
+    AppLogger.w('app', 'pairing code unavailable, continuing '
+        'with the link only: $e\n$s');
+  }
 }

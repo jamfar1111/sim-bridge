@@ -123,6 +123,14 @@ class BleLink {
   Future<bool> get isBluetoothOn async =>
       (await _methods.invokeMethod<bool>('isBluetoothOn')) ?? false;
 
+  /// Bluetooth radio state (iOS central side; finding U3): `"on" |
+  /// "poweredOff" | "unauthorized" | "unsupported" | "unknown"`.
+  /// The Swift side implements it; where it does not exist the call
+  /// throws MissingPluginException and callers fall back to
+  /// "connecting" instead of guessing the radio state.
+  Future<String> bluetoothState() async =>
+      await _methods.invokeMethod<String>('bluetoothState') ?? 'unknown';
+
   /// Opens the system "turn on Bluetooth" dialog (Android only).
   /// Returns whether Bluetooth is on after the user answers.
   Future<bool> requestEnableBluetooth() async =>

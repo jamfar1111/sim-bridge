@@ -4,6 +4,7 @@
 // FakeTransport.
 import 'dart:async';
 
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sim_bridge/src/link/link.dart';
 import 'package:sim_bridge/src/protocol/protocol.dart';
@@ -116,6 +117,12 @@ class FakeClientAudioSink implements ClientAudioSink {
   final List<AudioFrame> played = [];
   final capturedController = StreamController<AudioFrame>.broadcast();
 
+  /// Codecs the fake engine reports (finding P4).
+  List<String> codecs = const ['opus', 'pcmu'];
+
+  @override
+  Future<List<String>> supportedCodecs() async => codecs;
+
   @override
   Future<void> startAudio(
           {required String codec, required int rate, int? bitrate}) async {
@@ -188,6 +195,7 @@ class ClientHarness {
       LinkConnection Function(Transport) connectionFactory,
       FakeAudioBridge bridge,
     )? makeHub,
+    Duration pairingTimeout = const Duration(seconds: 30),
   }) {
     final hubKeys = P256.generate();
     final token = P256.randomNonce();
@@ -230,6 +238,7 @@ class ClientHarness {
       ownKey: P256.generate(),
       audioSink: sink,
       clientName: 'Test iPhone',
+      pairingTimeout: pairingTimeout,
     );
     client.store = store;
     return ClientHarness._(
@@ -527,6 +536,122 @@ void main() {
       expect(h.client.isConnected, isTrue);
       h.close();
       hub2.dispose();
+    });
+
+    test('pairing with a wrong token fails instead of hanging (B1)',
+        () async {
+      // An expired code (5-minute TTL) looks exactly like this to
+      // the iPhone: the Hub rejects every HELLO.
+      final h = ClientHarness.open(
+        pairingTimeout: const Duration(milliseconds: 500),
+      );
+      String? failedReason;
+      h.client.onPairFailed = (reason) => failedReason = reason;
+      var paired = false;
+      h.client.onPaired = () => paired = true;
+      h.client.pair(PairingCode(
+        h.hubKeys.publicEncoded,
+        P256.randomNonce(), // not the Hub's open token: rejected
+        'Android',
+      ));
+      await waitFor(() => failedReason != null);
+      expect(failedReason, 'timeout');
+      expect(paired, isFalse);
+      expect(h.client.isPaired, isFalse);
+      expect(h.client.isConnected, isFalse);
+      expect(h.store.linkUp, 0);
+      // The dead token is not retried forever: no connection
+      // appears after the failure.
+      await Future<void>.delayed(const Duration(milliseconds: 700));
+      expect(h.hub.conns, isEmpty);
+      h.close();
+    });
+
+    test('pairing times out when the handshake never completes (B1)',
+        () async {
+      final sink = FakeClientAudioSink();
+      final client = LinkClient(
+        transportFactory: () async {
+          final (_, b) = FakeTransport.pair();
+          return b; // far end never attached: HELLO goes nowhere
+        },
+        ownKey: P256.generate(),
+        audioSink: sink,
+        pairingTimeout: const Duration(milliseconds: 300),
+      );
+      String? failedReason;
+      client.onPairFailed = (reason) => failedReason = reason;
+      var paired = false;
+      client.onPaired = () => paired = true;
+      client.pair(PairingCode(
+        P256.generate().publicEncoded,
+        P256.randomNonce(),
+        'Android',
+      ));
+      await waitFor(() => failedReason != null);
+      expect(failedReason, 'timeout');
+      expect(paired, isFalse);
+      expect(client.isPaired, isFalse);
+      expect(client.isConnected, isFalse);
+      client.dispose();
+    });
+
+    test('call control fails fast when the link is down (P3)', () async {
+      final h = ClientHarness.open();
+      // Never paired: no connection at all.
+      expect(() => h.client.answer('c1'), throwsStateError);
+      expect(() => h.client.reject('c1'), throwsStateError);
+      expect(() => h.client.end('c1'), throwsStateError);
+      expect(() => h.client.hold('c1', true), throwsStateError);
+      expect(() => h.client.mute('c1', true), throwsStateError);
+      expect(() => h.client.dtmf('c1', '5'), throwsStateError);
+      expect(() => h.client.take('c1'), throwsStateError);
+      // ...and again after a link drop: the action must not be
+      // sent into the void.
+      await h.pair();
+      h.hub.conns.first.close('test drop');
+      await waitFor(() => h.store.linkLost == 1);
+      expect(() => h.client.answer('c1'), throwsStateError);
+      h.close();
+    });
+
+    test('sync advertises the audio sink codecs, not the default (P4)',
+        () async {
+      final h = ClientHarness.open();
+      h.sink.codecs = ['pcmu'];
+      await h.pair();
+      await waitFor(() => h.client.codecs.length == 1);
+      expect(h.client.codecs, ['pcmu']);
+      await waitFor(() => h.hub.conns.isNotEmpty);
+      expect(h.hub.conns.first.codecs, ['pcmu']);
+      h.close();
+    });
+
+    test('IosClientAudioSink falls back to the default codecs (P4)',
+        () async {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      // No native handler: MissingPluginException → default list.
+      final bridge = IosAudioBridge();
+      final sink = IosClientAudioSink(bridge);
+      expect(await sink.supportedCodecs(), ['opus', 'pcmu']);
+      // A native engine without Opus reports only PCMU.
+      messenger.setMockMethodCallHandler(
+        const MethodChannel('com.simbridge/audio'),
+        (call) async {
+          if (call.method == 'supportedCodecs') return ['pcmu'];
+          return null;
+        },
+      );
+      try {
+        expect(await sink.supportedCodecs(), ['pcmu']);
+      } finally {
+        messenger.setMockMethodCallHandler(
+          const MethodChannel('com.simbridge/audio'),
+          null,
+        );
+      }
     });
   });
 }

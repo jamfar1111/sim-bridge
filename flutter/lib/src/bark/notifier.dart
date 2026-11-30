@@ -43,6 +43,7 @@ class FarWakeNotifier {
     BarkKeyStore? keyStore,
     this.callDedupe = const Duration(minutes: 10),
     this.smsDedupe = const Duration(seconds: 30),
+    this.failureCooldown = const Duration(seconds: 30),
     this.dryRun = false,
     this.appScheme = 'simbridge',
   }) : _clientFactory =
@@ -66,6 +67,13 @@ class FarWakeNotifier {
   /// The same SMS delivered twice is pushed once within this window.
   final Duration smsDedupe;
 
+  /// A failed push is not retried within this window: a retry storm
+  /// helps nobody, and the call is still ringing afterwards, so the
+  /// next report past the cooldown retries it. This is a backoff,
+  /// not dedupe — the dedupe window above is only recorded on a
+  /// successful push (finding U2).
+  final Duration failureCooldown;
+
   /// When true, pushes are recorded in [dryRunSent] instead of
   /// being sent. Used in tests (and by on-device self-tests).
   bool dryRun;
@@ -79,6 +87,25 @@ class FarWakeNotifier {
   final List<BarkPush> dryRunSent = [];
 
   final Map<String, DateTime> _recent = {};
+  final Map<String, DateTime> _failedAt = {};
+
+  /// Keys with a push currently in flight (see [_notify]).
+  final Set<String> _inFlight = {};
+
+  /// Consecutive failed push attempts (any key): reset to 0 by the
+  /// next successful push. Exposed so the UI (or the log) can show
+  /// the app is failing to wake the iPhone (finding U2).
+  int get consecutiveFailures => _consecutiveFailures;
+  int _consecutiveFailures = 0;
+
+  /// The last push failure's error text, or `null` when the last
+  /// push succeeded (or none was attempted yet).
+  String? get lastFailure => _lastFailure;
+  String? _lastFailure;
+
+  /// When the last push failure happened (`null` when none yet).
+  DateTime? get lastFailureAt => _lastFailureAt;
+  DateTime? _lastFailureAt;
 
   /// Restores the device key saved by an earlier run, if any.
   Future<void> loadStoredKey() async {
@@ -136,30 +163,79 @@ class FarWakeNotifier {
     final now = DateTime.now();
     final last = _recent[key];
     if (last != null && now.difference(last) < window) return false;
+    // A recent failure backs off retries for this key (see
+    // [failureCooldown]): without it a re-reported ringing call
+    // would hammer the Bark server.
+    final failedAt = _failedAt[key];
+    if (failedAt != null &&
+        now.difference(failedAt) < failureCooldown) {
+      return false;
+    }
+    // A push for this key is already running: the Hub re-reports a
+    // ringing call (or an SMS) while the first push is still in
+    // flight, and it must not send twice. The dedupe window below
+    // is only recorded on success, so without this guard the two
+    // concurrent reports would both push.
+    if (_inFlight.contains(key)) return false;
     // No client yet: do not burn the dedupe window — the key may
     // still arrive (over the next sync) while the call is ringing.
     // Dry-run mode is the exception: tests record pushes with no key.
     if (!dryRun && _client == null) return false;
-    _recent[key] = now;
     _prune(now);
-    final push = BarkPush(title: title, body: body, url: url);
-    if (dryRun) {
-      dryRunSent.add(push);
-      return true;
+    _inFlight.add(key);
+    try {
+      final push = BarkPush(title: title, body: body, url: url);
+      if (dryRun) {
+        dryRunSent.add(push);
+        _recent[key] = now;
+        _noteSuccess();
+        return true;
+      }
+      final result = await _client!.push(
+        title: title,
+        body: body,
+        url: url,
+        retries: retries,
+      );
+      if (result.ok) {
+        // Dedupe is recorded ONLY on success (finding U2): a failed
+        // push must not burn the window, or a still-ringing call
+        // could never be retried.
+        _recent[key] = now;
+        _noteSuccess();
+        AppLogger.i('bark', 'push $key ok=true');
+      } else {
+        _failedAt[key] = now;
+        _noteFailure(result.error);
+        AppLogger.e('bark', 'push $key failed '
+            '($consecutiveFailures in a row): ${result.error}');
+      }
+      return result.ok;
+    } finally {
+      _inFlight.remove(key);
     }
-    final result = await _client!.push(
-      title: title,
-      body: body,
-      url: url,
-      retries: retries,
-    );
-    AppLogger.i('bark', 'push $key ok=${result.ok}');
-    return result.ok;
+  }
+
+  void _noteSuccess() {
+    if (_consecutiveFailures > 0) {
+      AppLogger.i('bark',
+          'push recovered after $_consecutiveFailures failures');
+    }
+    _consecutiveFailures = 0;
+    _lastFailure = null;
+    _lastFailureAt = null;
+  }
+
+  void _noteFailure(String? error) {
+    _consecutiveFailures++;
+    _lastFailure = error;
+    _lastFailureAt = DateTime.now();
   }
 
   void _prune(DateTime now) {
     final longest = callDedupe > smsDedupe ? callDedupe : smsDedupe;
     final cutoff = now.subtract(longest);
     _recent.removeWhere((_, at) => at.isBefore(cutoff));
+    _failedAt.removeWhere((_, at) => at.isBefore(cutoff));
   }
 }

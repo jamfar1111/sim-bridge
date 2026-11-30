@@ -34,10 +34,17 @@ from Kotlin arrive in Dart as `int`; Dart `int` arrives in Kotlin as
 Contract methods (see `channels.dart` `BleLink`): `startAdvertising`
 `{serviceUuid, psm}` → bool, `stopAdvertising`, `connect` `{address}`,
 `disconnect`, `write` `{bytes}`, `wake` `{address}`, `tune`
-`{address, high}`, `isConnected` `{address?}` → bool, `isBluetoothOn`
-→ bool, `requestEnableBluetooth` → bool (opens the system "turn on
+`{address, high}`, `isConnected` (no arguments) → bool, `isBluetoothOn`
+→ bool, `bluetoothState` (no arguments) → String (iOS only: the
+central's state as `"on" | "poweredOff" | "unauthorized" | "unsupported" |
+"unknown"`; Android does not implement it — the Dart side treats a
+missing method as unknown and keeps `connecting`), `requestEnableBluetooth` → bool (opens the system "turn on
 Bluetooth" dialog; completes with whether Bluetooth is on after the
-user answers).
+user answers). (Dart calls `isConnected` with no arguments — see
+`channels.dart` `BleLink.isConnected`. The Android native side also
+accepts an optional `{address}` to check one pipe — `null` means
+"any pipe" — but Dart never sends it; the iOS side ignores
+arguments and reports whether its central is connected.)
 
 Events (`com.simbridge/ble/events`, `BleEvent.parse`):
 - raw bytes (`Uint8List`) — a chunk of the record byte stream.
@@ -346,7 +353,9 @@ Android (`android/app/src/main/kotlin/com/simbridge/`):
   `G711.kt`, `Adb.kt` — audio/helper/Opus/adb + channel.
 - `helper/HelperMain.kt`, `CallAudio.kt`, `Net.kt`, `ShellEnv.kt` — the
   shell helper (runs as uid 2000; copied from Tether, package renamed).
-- `sim_bridge/MainActivity.kt` — registers the four plugins.
+- `sim_bridge/MainActivity.kt` — registers the five plugins
+  (`BlePlugin`, `TelecomPlugin`, `SmsPlugin`, `CallAudioPlugin`,
+  `LogMirrorPlugin`).
 - `AndroidManifest.xml`, `app/build.gradle.kts` — permissions, services,
   receivers, dependencies.
 

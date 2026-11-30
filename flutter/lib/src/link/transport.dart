@@ -47,6 +47,7 @@ class FakeTransport implements Transport {
     this.label = 'fake',
     this.address = 'fake',
     this.dry = false,
+    this.isBle = true,
   });
 
   /// Creates two transports wired to each other.
@@ -55,9 +56,12 @@ class FakeTransport implements Transport {
     String addressA = 'fake-a',
     String addressB = 'fake-b',
     bool dry = false,
+    bool isBle = true,
   }) {
-    final a = FakeTransport(label: label, address: addressA, dry: dry);
-    final b = FakeTransport(label: label, address: addressB, dry: dry);
+    final a =
+        FakeTransport(label: label, address: addressA, dry: dry, isBle: isBle);
+    final b =
+        FakeTransport(label: label, address: addressB, dry: dry, isBle: isBle);
     a._peer = b;
     b._peer = a;
     return (a, b);
@@ -71,6 +75,11 @@ class FakeTransport implements Transport {
 
   @override
   final bool dry;
+
+  /// A fake pair stands in for the real (BLE) link unless a test
+  /// says otherwise (`isBle: false` models a far-mode transport).
+  /// Read by [transportIsBle] (see `ble_transport.dart`).
+  final bool isBle;
 
   FakeTransport? _peer;
   void Function(List<int>, int)? _onBytes;

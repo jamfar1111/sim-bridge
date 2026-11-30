@@ -436,12 +436,20 @@ abstract class WebrtcSignalling {
 /// incoming ones are verified ([SignallingAuth]); unsigned or
 /// tampered messages are dropped. Re-delivered messages (cursor
 /// regression) are dropped by content hash ([SignallingDedupe]).
+///
+/// Timeouts (finding P2): every HTTP call has an explicit budget,
+/// so a hung Worker can never stall the handshake or the poll loop
+/// forever. A POST that times out fails the send (the caller
+/// retries); a GET that times out just means no new messages —
+/// the next poll retries, it is not an error.
 class HttpSignalling implements WebrtcSignalling {
   HttpSignalling(
     this.base, {
     required this.room,
     this.pollInterval = const Duration(seconds: 2),
     this.authKey,
+    this.postTimeout = const Duration(seconds: 10),
+    this.pollTimeout = const Duration(seconds: 35),
     HttpClient? client,
   }) : _client = client ?? HttpClient() {
     _pollTimer = Timer.periodic(pollInterval, (_) => unawaited(_poll()));
@@ -455,6 +463,16 @@ class HttpSignalling implements WebrtcSignalling {
   /// HMAC key for signalling messages (SHA-256 of the pairing
   /// token); `null` accepts unsigned messages (first pairing).
   final List<int>? authKey;
+
+  /// Budget for one POST: a send that takes longer fails instead
+  /// of hanging the handshake.
+  final Duration postTimeout;
+
+  /// Budget for one GET poll. The GET is a long-poll — the server
+  /// may hold it open — so this is deliberately longer than the
+  /// server's poll window; a timeout here only means no new
+  /// messages, and the next poll retries.
+  final Duration pollTimeout;
 
   final HttpClient _client;
 
@@ -473,6 +491,13 @@ class HttpSignalling implements WebrtcSignalling {
     final key = authKey;
     final signed =
         key == null ? message : SignallingAuth.sign(message, key);
+    // One budget for the whole POST (finding P2): a hung Worker
+    // fails the send with a TimeoutException instead of stalling
+    // the handshake forever.
+    await _send(signed).timeout(postTimeout);
+  }
+
+  Future<void> _send(Map<String, dynamic> signed) async {
     final request = await _client.postUrl(base.resolve('/signal'));
     request.headers.contentType = ContentType.json;
     request.write(jsonEncode({'room': room, 'message': signed}));
@@ -491,10 +516,10 @@ class HttpSignalling implements WebrtcSignalling {
         'room': room,
         'since': '$_cursor',
       });
-      final request = await _client.getUrl(uri);
-      final response = await request.close();
-      final text = await response.transform(utf8.decoder).join();
-      final decoded = jsonDecode(text);
+      // A timeout here is not an error: it just means no new
+      // messages, and the next poll retries (finding P2). The
+      // catch below swallows it like any other transient failure.
+      final decoded = await _pollOnce(uri).timeout(pollTimeout);
       if (decoded is Map<String, dynamic>) {
         final msgs = decoded['messages'];
         if (msgs is List) {
@@ -517,6 +542,13 @@ class HttpSignalling implements WebrtcSignalling {
     } finally {
       _polling = false;
     }
+  }
+
+  Future<Object?> _pollOnce(Uri uri) async {
+    final request = await _client.getUrl(uri);
+    final response = await request.close();
+    final text = await response.transform(utf8.decoder).join();
+    return jsonDecode(text);
   }
 
   @override

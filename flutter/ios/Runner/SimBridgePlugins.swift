@@ -84,6 +84,8 @@ final class BlePlugin: NSObject, FlutterPlugin {
             result(nil)
         case "isConnected":
             result(central.isConnected)
+        case "bluetoothState":
+            result(central.bluetoothState)
         default:
             result(FlutterMethodNotImplemented)
         }
@@ -111,13 +113,13 @@ final class CallKitPlugin: NSObject, FlutterPlugin {
         methods.setMethodCallHandler(instance.handle)
         let events = FlutterEventChannel(name: "com.simbridge/callkit/events", binaryMessenger: registrar.messenger())
         events.setStreamHandler(instance)
-        // CallKitManager is @MainActor, so it is created and wired on the main actor. Registration runs on the
-        // main thread, so this hop runs before any Dart call can arrive.
-        Task { @MainActor in
-            instance.manager = CallKitManager()
-            instance.manager?.onAction = { action in
-                DispatchQueue.main.async { instance.sink?(action) }
-            }
+        // CallKitManager is @MainActor, so it is created on the main actor. Registration runs on the
+        // main thread (AppDelegate.didInitializeImplicitFlutterEngine, during launch), so create it
+        // synchronously here instead of in a Task: no Dart call can arrive before the manager exists.
+        // (The `not_ready` guard in handle() stays as a safety net.)
+        instance.manager = MainActor.assumeIsolated { CallKitManager() }
+        instance.manager?.onAction = { action in
+            DispatchQueue.main.async { instance.sink?(action) }
         }
     }
 

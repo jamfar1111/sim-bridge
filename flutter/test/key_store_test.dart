@@ -1,5 +1,7 @@
 // Tests for the key store: own key persistence, paired centrals,
 // pairing tokens (5-minute TTL, 10-minute repeat grace), peer memory.
+import 'dart:convert' show jsonEncode;
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sim_bridge/src/link/key_store.dart';
 import 'package:sim_bridge/src/protocol/protocol.dart';
@@ -84,6 +86,47 @@ void main() {
       expect(keys.currentToken, isNull);
       expect(keys.tokenFor(central), code.token);
       expect(keys.tokenFor(other), isNull);
+    });
+
+    test('an open pairing code older than 5 minutes is expired (TTL)',
+        () async {
+      // A code persisted 6 minutes ago: reloading it must treat
+      // the token as gone (KeyStore.pairingTtl, protocol §3).
+      final backend = MemoryKeyStoreBackend();
+      final token = P256.randomNonce();
+      final stale = DateTime.now()
+          .subtract(const Duration(minutes: 6))
+          .millisecondsSinceEpoch;
+      await backend.write(
+        // Mirrors KeyStore's `_pairingKey` storage entry.
+        'sim_bridge_pairing',
+        jsonEncode({'token': b64url(token), 'createdAt': stale}),
+      );
+      final reloaded = KeyStore(backend: backend);
+      await reloaded.init();
+      expect(reloaded.currentToken, isNull);
+      expect(reloaded.tokenFor(P256.generate().publicEncoded), isNull);
+      // ...while a fresh code the same age as the TTL is still open.
+      final fresh = KeyStore(backend: MemoryKeyStoreBackend());
+      await fresh.init();
+      final code = await fresh.openPairing('Galaxy A52');
+      expect(fresh.currentToken, code.token);
+    });
+
+    test('a repeat HELLO re-derives the key from the accepted token (P6)',
+        () async {
+      final central = P256.generate().publicEncoded;
+      final code = await keys.openPairing('Galaxy A52');
+      await keys.completePairing(central);
+      expect(keys.signallingKey, P256.sha256([code.token]));
+      // The central lost our FIN and repeats its pair HELLO within
+      // the grace window: pairing is already closed, so the open
+      // token is gone — the accepted token is the last pairing's,
+      // and completing it again must keep the key derived from it.
+      await keys.completePairing(central);
+      expect(keys.signallingKey, P256.sha256([code.token]));
+      expect(keys.tokenFor(central), code.token);
+      expect(keys.tokenFor(P256.generate().publicEncoded), isNull);
     });
 
     test('peer is remembered and forgotten', () async {

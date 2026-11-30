@@ -18,6 +18,7 @@ import '../log/log.dart';
 import '../protocol/audio.dart';
 import '../protocol/crypto.dart';
 import '../protocol/messages.dart';
+import 'ble_transport.dart';
 import 'callkit.dart';
 import 'connection.dart';
 import 'ios_audio.dart';
@@ -90,6 +91,12 @@ abstract class ClientAudioSink {
 
   Future<void> playFrame(
       {required int codec, required int seq, required List<int> payload});
+
+  /// Codecs this phone can encode/decode, advertised in `sync`
+  /// (finding P4). Defaults to the two codecs the protocol knows;
+  /// the iOS sink asks the native engine, which may lack Opus.
+  Future<List<String>> supportedCodecs() async =>
+      const ['opus', 'pcmu'];
 }
 
 /// [ClientAudioSink] over the iOS `com.simbridge/audio` channel.
@@ -116,6 +123,19 @@ class IosClientAudioSink implements ClientAudioSink {
           required int seq,
           required List<int> payload}) =>
       _bridge.playFrame(codec: codec, seq: seq, payload: payload);
+
+  /// The native engine's real codec list (finding P4): `['opus',
+  /// 'pcmu']`, or `['pcmu']` when AudioToolbox Opus is unavailable.
+  /// Falls back to the protocol default when the native side does
+  /// not implement it (yet).
+  @override
+  Future<List<String>> supportedCodecs() async {
+    try {
+      return await _bridge.supportedCodecs();
+    } catch (_) {
+      return const ['opus', 'pcmu'];
+    }
+  }
 }
 
 /// The iPhone side of one link to the Android phone.
@@ -133,6 +153,7 @@ class LinkClient implements ConnectionListener {
     this.store,
     this.clientName = 'iPhone',
     this.pingInterval = const Duration(seconds: 25),
+    this.pairingTimeout = const Duration(seconds: 30),
   }) {
     _capturedSub = audioSink.captured.listen(
       (frame) {
@@ -163,12 +184,25 @@ class LinkClient implements ConnectionListener {
   /// How often to ping while connected (the Hub answers `pong`).
   final Duration pingInterval;
 
+  /// How long a pairing attempt may take before it is declared
+  /// failed (finding B1): long enough for a couple of handshake
+  /// attempts with reconnect backoff, short enough that the user
+  /// is not left on "connecting…" forever.
+  final Duration pairingTimeout;
+
   /// This iPhone's Bark device key (sent in every `sync`).
   String? barkKey;
 
   /// Called after a successful pair-mode handshake, so the caller can
   /// persist the peer (KeyStore).
   void Function()? onPaired;
+
+  /// Called when a pairing attempt fails: the handshake never
+  /// completed (rejected — e.g. an expired code — or the pairing
+  /// timeout fired). The caller resets to unpaired and lets the
+  /// user retry with a fresh code (finding B1). The argument is a
+  /// short machine-readable reason (`'timeout'` / `'rejected'`).
+  void Function(String reason)? onPairFailed;
 
   /// Called when the user unpairs (or the peer unpairs us).
   void Function()? onUnpaired;
@@ -191,6 +225,19 @@ class LinkClient implements ConnectionListener {
   StreamSubscription<AudioFrame>? _capturedSub;
   Timer? _pingTimer;
   int _nextId = 1;
+
+  /// A pairing attempt is in flight (set by [pair], cleared by a
+  /// successful handshake or by [_failPair]).
+  bool _pairing = false;
+  Timer? _pairTimer;
+
+  /// Codecs advertised in `sync` (finding P4): the audio sink's
+  /// real list once [refreshCodecs] has run, the protocol default
+  /// until then.
+  List<String> _codecs = const ['opus', 'pcmu'];
+
+  /// The codec list the next `sync` will advertise.
+  List<String> get codecs => List.unmodifiable(_codecs);
 
   /// Monotonic counter for dial call ids (`c1`, `c2`, …) — never
   /// reused while the client lives (finding N12).
@@ -219,11 +266,15 @@ class LinkClient implements ConnectionListener {
       _link?.current as CentralConnection?;
 
   /// Starts the (re)connect loop. Does nothing until paired.
+  /// Also refreshes the advertised codec list from the audio sink
+  /// (finding P4), so the first `sync` already carries the real
+  /// codecs instead of the hardcoded default.
   void start() {
     final peer = _peerStatic;
     if (peer == null || _link != null) return;
     AppLogger.i('client', 'connect loop start');
     _closedByUs = false;
+    unawaited(refreshCodecs());
     final token = _pairToken;
     _link = ReconnectingLink(
       transportFactory: transportFactory,
@@ -238,9 +289,15 @@ class LinkClient implements ConnectionListener {
   }
 
   /// Stops reconnecting and closes the current connection, if any.
+  /// A pairing attempt in flight is abandoned, not failed: the
+  /// user (or an unpair) stopped it on purpose, so [onPairFailed]
+  /// must not fire.
   void stop() {
     AppLogger.i('client', 'stop');
     _closedByUs = true;
+    _pairing = false;
+    _pairTimer?.cancel();
+    _pairTimer = null;
     _pingTimer?.cancel();
     _pingTimer = null;
     _link?.stop();
@@ -268,7 +325,10 @@ class LinkClient implements ConnectionListener {
 
   /// Pairs with the Android phone from a scanned QR code: connects
   /// in pair mode with the code's token. On success [onPaired] fires
-  /// and the caller persists the peer.
+  /// and the caller persists the peer; on failure (rejected, or the
+  /// handshake never completes within [pairingTimeout]) [onPairFailed]
+  /// fires and the attempt is abandoned (finding B1) — the caller
+  /// must not report success before [onPaired].
   void pair(PairingCode code) {
     AppLogger.i('client', 'pairing with ${code.deviceName}');
     _peerStatic = code.peripheralKey;
@@ -276,7 +336,54 @@ class LinkClient implements ConnectionListener {
     _peerName = code.deviceName;
     _link?.stop();
     _link = null;
+    _pairing = true;
+    _pairTimer?.cancel();
+    _pairTimer = Timer(pairingTimeout, () => _failPair('timeout'));
     start();
+  }
+
+  /// A pairing attempt failed: stop hammering the peer with a dead
+  /// token (every retry would be rejected again), forget the peer,
+  /// and tell the caller so it can reset to unpaired and let the
+  /// user retry with a fresh code.
+  void _failPair(String reason) {
+    if (!_pairing) return;
+    _pairing = false;
+    _pairTimer?.cancel();
+    _pairTimer = null;
+    AppLogger.w('client', 'pairing failed: $reason');
+    _peerStatic = null;
+    _pairToken = null;
+    _peerName = null;
+    stop();
+    onPairFailed?.call(reason);
+  }
+
+  /// Asks the audio sink for the codecs it can really encode/decode
+  /// (finding P4). The next `sync` advertises this list. A failure
+  /// (or an empty list) keeps the protocol default.
+  Future<void> refreshCodecs() async {
+    try {
+      final codecs = await audioSink.supportedCodecs();
+      if (codecs.isNotEmpty) _codecs = List.unmodifiable(codecs);
+    } catch (_) {
+      // Keep the default list.
+    }
+  }
+
+  /// Bluetooth radio state, when the current transport is BLE:
+  /// `"on" | "poweredOff" | "unauthorized" | "unsupported" |
+  /// "unknown"`. Returns `null` for a non-BLE transport, or when
+  /// the native side does not implement it (finding U3): the caller
+  /// falls back to "connecting" instead of guessing.
+  Future<String?> bluetoothState() async {
+    final transport = _link?.current?.transport;
+    if (transport is! BleTransport) return null;
+    try {
+      return await transport.link.bluetoothState();
+    } catch (_) {
+      return null;
+    }
   }
 
   /// Resumes a previously paired peer (no token): the handshake runs
@@ -324,6 +431,23 @@ class LinkClient implements ConnectionListener {
     _callKit = kit;
   }
 
+  /// Mirrors a call into CallKit without ever crashing the Dart
+  /// side (finding I3 — same helper as the Hub's): a CallKit
+  /// failure (missing native method, dead channel) is logged, never
+  /// thrown — the link must survive it.
+  void _mirrorCallKit(Future<void>? Function() call) {
+    Future<void>? future;
+    try {
+      future = call();
+    } catch (e) {
+      AppLogger.w('callkit', 'mirror failed: $e');
+      return;
+    }
+    unawaited(future?.catchError((Object e) {
+      AppLogger.w('callkit', 'mirror failed: $e');
+    }));
+  }
+
   CallKitBridge? _callKit;
 
   // ------------------------------------------------------------------
@@ -344,7 +468,9 @@ class LinkClient implements ConnectionListener {
       'sms': s?.smsSince ?? 0,
       'calls': s?.callsSince ?? 0,
       'contacts': s?.contactsVersion ?? '',
-      'codecs': const ['opus', 'pcmu'],
+      // The audio sink's real codec list (finding P4), refreshed at
+      // startup — not the old hardcoded `['opus', 'pcmu']`.
+      'codecs': _codecs,
       'client': client,
     }));
   }
@@ -425,22 +551,35 @@ class LinkClient implements ConnectionListener {
     return _timeout(id, completer);
   }
 
+  /// The live connection, or a clear failure (finding P3): call
+  /// control must never be sent into the void when the link is
+  /// down — the caller reports the failure instead of the user
+  /// thinking the action went through.
+  LinkConnection _upConnection(String action) {
+    final c = _connection;
+    if (c == null || !c.isUp) {
+      throw StateError('$action dropped: link is not up');
+    }
+    return c;
+  }
+
   void answer(String cid) {
-    _connection?.sendUrgent(
+    _upConnection('call.answer').sendUrgent(
         Message(MessageType.callAnswer, b: {'cid': cid}));
   }
 
   void reject(String cid) {
-    _connection?.sendUrgent(
+    _upConnection('call.reject').sendUrgent(
         Message(MessageType.callReject, b: {'cid': cid}));
   }
 
   void end(String cid) {
-    _connection?.sendUrgent(Message(MessageType.callEnd, b: {'cid': cid}));
+    _upConnection('call.end').sendUrgent(
+        Message(MessageType.callEnd, b: {'cid': cid}));
   }
 
   void hold(String cid, bool on) {
-    _connection?.sendUrgent(
+    _upConnection('call.hold').sendUrgent(
         Message(MessageType.callHold, b: {'cid': cid, 'on': on}));
   }
 
@@ -449,17 +588,18 @@ class LinkClient implements ConnectionListener {
     // (finding N4; the Hub's `callMute` handler reads only `on`).
     // `cid` is kept as a parameter so callers do not change; it is
     // deliberately not sent.
-    _connection?.sendUrgent(
+    _upConnection('call.mute').sendUrgent(
         Message(MessageType.callMute, b: {'on': on}));
   }
 
   void dtmf(String cid, String digit) {
-    _connection?.sendUrgent(
+    _upConnection('call.dtmf').sendUrgent(
         Message(MessageType.callDtmf, b: {'cid': cid, 'd': digit}));
   }
 
   void take(String cid) {
-    _connection?.sendUrgent(Message(MessageType.callTake, b: {'cid': cid}));
+    _upConnection('call.take')
+        .sendUrgent(Message(MessageType.callTake, b: {'cid': cid}));
   }
 
   Future<Map<String, dynamic>> getNet() =>
@@ -509,6 +649,11 @@ class LinkClient implements ConnectionListener {
   void onEstablished(LinkConnection c, bool newlyPaired) {
     AppLogger.i('client', 'link up newlyPaired=$newlyPaired');
     if (newlyPaired) {
+      // The handshake completed: the pairing attempt is over, so
+      // the failure timer must not fire after the fact.
+      _pairing = false;
+      _pairTimer?.cancel();
+      _pairTimer = null;
       // `onPaired` first: the caller persists the signalling key
       // from [pairToken] (finding N6) before it is cleared. The
       // pairing token has done its job: later reconnects must
@@ -578,7 +723,7 @@ class LinkClient implements ConnectionListener {
       case MessageType.callState:
         final call = CallInfo.fromJson(m.b);
         s?.applyCallState(call);
-        unawaited(_callKit?.reportCall(call));
+        _mirrorCallKit(() => _callKit?.reportCall(call));
       case MessageType.callList:
         s?.applyCallList(_parseList(m.b['calls'], CallInfo.fromJson));
       case MessageType.callDialed:
@@ -589,9 +734,10 @@ class LinkClient implements ConnectionListener {
         final cid = _dialCids.remove(m.re);
         if (cid != null) {
           if (ok) {
-            unawaited(_callKit?.dialAccepted());
+            _mirrorCallKit(() => _callKit?.dialAccepted());
           } else {
-            unawaited(_callKit?.dialFailed(err ?? 'dial failed'));
+            _mirrorCallKit(
+                () => _callKit?.dialFailed(err ?? 'dial failed'));
           }
         }
       case MessageType.callsDeleted:
@@ -662,7 +808,7 @@ class LinkClient implements ConnectionListener {
     if (!_closedByUs) {
       store?.applyLinkLost();
     }
-    unawaited(_callKit?.linkLost());
+    _mirrorCallKit(() => _callKit?.linkLost());
   }
 
   static List<T> _parseList<T>(

@@ -5,6 +5,7 @@
 /// fresh ones from the Cloudflare API.
 library;
 
+import 'dart:async';
 import 'dart:convert' show jsonDecode, utf8;
 import 'dart:io' show HttpClient, HttpException, HttpHeaders;
 
@@ -108,22 +109,20 @@ abstract final class CloudflareTurn {
     required String keyId,
     Uri? baseUri, // tests only: point at a local stub server
     HttpClient? client,
+    // Budget for the whole request (finding P2): a hung Cloudflare
+    // API fails with a TimeoutException instead of stalling the
+    // Link tab forever.
+    Duration timeout = const Duration(seconds: 15),
   }) async {
     final base = baseUri ?? Uri.parse('https://rtc.live.cloudflare.com');
     final uri = base.resolve(
         '/v1/turn/keys/$keyId/credentials/generate-ice-servers');
     final http = client ?? HttpClient();
     try {
-      final request = await http.postUrl(uri);
-      request.headers
-          .set(HttpHeaders.authorizationHeader, 'Bearer $apiToken');
-      request.headers.set(HttpHeaders.contentTypeHeader, 'application/json');
-      request.write('{}');
-      final response = await request.close();
-      final text = await response.transform(utf8.decoder).join();
-      if (response.statusCode >= 400) {
-        throw HttpException(
-            'TURN credentials ${response.statusCode}: $text');
+      final (statusCode, text) =
+          await _post(http, uri, apiToken).timeout(timeout);
+      if (statusCode >= 400) {
+        throw HttpException('TURN credentials $statusCode: $text');
       }
       final decoded = jsonDecode(text);
       final result = decoded is Map<String, dynamic>
@@ -145,5 +144,19 @@ abstract final class CloudflareTurn {
     } finally {
       if (client == null) http.close();
     }
+  }
+
+  /// One POST to the Cloudflare API: the status code and the body.
+  /// Kept separate so [fetch] can put one timeout budget around
+  /// the whole request (finding P2).
+  static Future<(int, String)> _post(
+      HttpClient http, Uri uri, String apiToken) async {
+    final request = await http.postUrl(uri);
+    request.headers.set(HttpHeaders.authorizationHeader, 'Bearer $apiToken');
+    request.headers.set(HttpHeaders.contentTypeHeader, 'application/json');
+    request.write('{}');
+    final response = await request.close();
+    final text = await response.transform(utf8.decoder).join();
+    return (response.statusCode, text);
   }
 }

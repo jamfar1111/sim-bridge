@@ -287,9 +287,16 @@ class KeyStore {
   /// A pairing completed: the code is closed, but the same central
   /// may repeat its pair HELLO for 10 minutes (it may have lost
   /// our FIN).
+  ///
+  /// The signalling key is derived from the token that authorized
+  /// this HELLO (finding P6): the open code's token, or — when the
+  /// HELLO was a repeat within the grace window and pairing is
+  /// already closed — that pairing's token. The old code used the
+  /// open token only, so a repeat HELLO derived nothing (and never
+  /// refreshed the grace window).
   Future<void> completePairing(List<int> centralKey) async {
     _requireLoaded();
-    final token = currentToken;
+    final token = tokenFor(centralKey);
     if (token != null) {
       _lastPairingCentral = List<int>.of(centralKey);
       _lastPairingToken = List<int>.of(token);

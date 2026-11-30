@@ -223,7 +223,23 @@ final class CallKitManager: NSObject {
         remote[c.cid] = nil
 
         if c.isEnded {
-            guard let uuid = uuids.removeValue(forKey: c.cid) else { return }
+            guard let uuid = uuids.removeValue(forKey: c.cid) else {
+                // The outgoing dial started here, ended on the Android phone before it was ever reported
+                // (busy / rejected at once): it lives only in `pendingOutgoing`, so end it in CallKit
+                // instead of leaving it showing "dialing" with ringback for ever. Matched by number —
+                // the dial has no call id yet.
+                if let p = pendingOutgoing, digits(c.num) == digits(pendingNumber) {
+                    pendingOutgoing = nil
+                    dialWatchdog?.cancel()
+                    CallAudioEngine.shared.ringback = false
+                    let reason: CXCallEndedReason
+                    if let cause = c.cause, cause.localizedCaseInsensitiveContains("busy") { reason = .failed }
+                    else { reason = .remoteEnded }
+                    reportEnded(p, reason)
+                    cleanup(p)
+                }
+                return
+            }
             cids[uuid] = nil
             info[uuid] = nil
             let reason: CXCallEndedReason
@@ -427,8 +443,13 @@ final class CallKitManager: NSObject {
 
     /// Answers a ringing call by its Android phone id.
     func answer(cid: String) { if let u = uuids[cid] { answer(u) } }
-    /// Ends a call by its Android-side id.
-    func end(cid: String) { if let u = uuids[cid] { end(u) } }
+    /// Ends a call by its Android-side id. An outgoing dial not yet reported by the Android phone has no
+    /// call id yet and lives only in `pendingOutgoing`: there is at most one such dial, so an end for an
+    /// unknown id while one is pending can only be that dial — end it instead of letting it ring on.
+    func end(cid: String) {
+        if let u = uuids[cid] { end(u) }
+        else if let p = pendingOutgoing { end(p) }
+    }
 
     func cid(for uuid: UUID) -> String? { cids[uuid] }
     func uuid(for cid: String) -> UUID? { uuids[cid] }
@@ -504,6 +525,7 @@ extension CallKitManager {
             CallAudioEngine.shared.ringback = true
             var event: [String: Any] = ["t": "dial", "num": number]
             if let sub = pendingSub { event["sub"] = sub }
+            pendingSub = nil
             onAction?(event)
         }
         startPerformed.insert(uuid)

@@ -3,7 +3,7 @@
 Deploy needs Farhad's own free Cloudflare account (no card required).
 
 ```sh
-cd cloudflare-worker
+cd flutter/docs/cloudflare-worker
 npx wrangler login
 npx wrangler deploy
 ```

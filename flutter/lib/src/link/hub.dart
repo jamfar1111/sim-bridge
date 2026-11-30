@@ -279,6 +279,25 @@ class Hub implements ConnectionListener {
     callKit = null;
   }
 
+  /// A CallKit mirror call that must never crash Dart: the native
+  /// manager is created asynchronously on the Swift side, so a
+  /// mirror can fail with `not_ready` (or a missing plugin) before
+  /// it exists — and a failed mirror must not take the Hub down
+  /// with it (finding I3-Dart). The call itself continues on the
+  /// Android phone; only the iPhone's mirror is lost.
+  void _mirrorCallKit(Future<void>? Function() call) {
+    Future<void>? future;
+    try {
+      future = call();
+    } catch (e) {
+      AppLogger.w('callkit', 'mirror failed: $e');
+      return;
+    }
+    unawaited(future?.catchError((Object e) {
+      AppLogger.w('callkit', 'mirror failed: $e');
+    }));
+  }
+
   /// A user action in CallKit becomes the `call.*` message the Hub
   /// routes to the phone, as if it had arrived from the iPhone's own
   /// connection — so audio claiming, dry-transport guards and replies
@@ -388,7 +407,7 @@ class Hub implements ConnectionListener {
     // A reconnected client gets the live call list again, and
     // CallKit is reconciled with it (calls the phone no longer has
     // are ended on the iPhone).
-    unawaited(callKit?.reconcile(liveCalls.values.toList()));
+    _mirrorCallKit(() => callKit?.reconcile(liveCalls.values.toList()));
   }
 
   bool _samePeer(LinkConnection a, LinkConnection b) {
@@ -420,7 +439,7 @@ class Hub implements ConnectionListener {
       // any more, so its mirrored CallKit calls end locally (they
       // continue on the Android phone).
       if (targets().isEmpty) {
-        unawaited(callKit?.linkLost());
+        _mirrorCallKit(() => callKit?.linkLost());
       }
     }
   }
@@ -503,6 +522,21 @@ class Hub implements ConnectionListener {
     // A test client may only touch calls on the test line, never a
     // real call: dry transports get their call controls ignored.
     if (c.transport.dry && _callControls.contains(m.t)) return;
+    try {
+      _dispatch(c, m);
+    } catch (e, s) {
+      // A malformed message (or a throwing handler) must not kill
+      // the session: log it and answer with an error where the
+      // message expects a reply (finding P5).
+      AppLogger.e('hub', 'dispatch ${m.t} failed: $e\n$s');
+      _sendDispatchError(c, m, e);
+    }
+  }
+
+  /// The message switch itself, split out so [onMessage] can guard
+  /// it. Fire-and-forget handlers go through [_run], so an
+  /// asynchronous failure is logged and answered the same way.
+  void _dispatch(LinkConnection c, Message m) {
     switch (m.t) {
       case MessageType.ping:
         c.send(Message(MessageType.pong,
@@ -529,43 +563,48 @@ class Hub implements ConnectionListener {
           }
           refresh();
         }
-        unawaited(sync(
-          c,
-          smsSince: (m.b['sms'] as num?)?.toInt() ?? 0,
-          callsSince: (m.b['calls'] as num?)?.toInt() ?? 0,
-          contactsVersion: m.b['contacts'] as String? ?? '',
-        ));
+        _run(c, m, () => sync(
+              c,
+              smsSince: (m.b['sms'] as num?)?.toInt() ?? 0,
+              callsSince: (m.b['calls'] as num?)?.toInt() ?? 0,
+              contactsVersion: m.b['contacts'] as String? ?? '',
+            ));
       case MessageType.smsSend:
-        unawaited(_sendSms(c, m));
+        _run(c, m, () => _sendSms(c, m));
       case MessageType.smsRead:
-        unawaited(_readSms(c, m));
+        _run(c, m, () => _readSms(c, m));
       case MessageType.smsDelete:
-        unawaited(_deleteSms(c, m));
+        _run(c, m, () => _deleteSms(c, m));
       case MessageType.callsDelete:
-        unawaited(_deleteCalls(c, m));
+        _run(c, m, () => _deleteCalls(c, m));
       case MessageType.listsSet:
-        unawaited(_setLists(c, m));
+        _run(c, m, () => _setLists(c, m));
       case MessageType.contactAdd:
-        unawaited(_addContact(c, m));
+        _run(c, m, () => _addContact(c, m));
       case MessageType.contactUpdate:
-        unawaited(_updateContact(c, m));
+        _run(c, m, () => _updateContact(c, m));
       case MessageType.contactStar:
-        unawaited(_starContact(c, m));
+        _run(c, m, () => _starContact(c, m));
       case MessageType.callAnswer:
         audio.claim(c);
         audio.reconcile(targets(), callWantsAudio: _callWantsAudio());
-        unawaited(data.answerCall(m.b['cid'] as String? ?? ''));
+        _run(c, m,
+            () => data.answerCall(m.b['cid'] as String? ?? ''));
       case MessageType.callTake:
         audio.claim(c);
         audio.reconcile(targets(), callWantsAudio: _callWantsAudio());
         _broadcastCalls();
       case MessageType.callReject:
-        unawaited(data.rejectCall(m.b['cid'] as String? ?? ''));
+        _run(c, m,
+            () => data.rejectCall(m.b['cid'] as String? ?? ''));
       case MessageType.callEnd:
-        unawaited(data.endCall(m.b['cid'] as String? ?? ''));
+        _run(c, m, () => data.endCall(m.b['cid'] as String? ?? ''));
       case MessageType.callHold:
-        unawaited(data.holdCall(
-            m.b['cid'] as String? ?? '', m.b['on'] as bool? ?? false));
+        _run(
+            c,
+            m,
+            () => data.holdCall(
+                m.b['cid'] as String? ?? '', m.b['on'] as bool? ?? false));
       case MessageType.callMute:
         if (c == audio.target) {
           audio.uplinkMuted = m.b['on'] as bool? ?? false;
@@ -573,15 +612,15 @@ class Hub implements ConnectionListener {
       case MessageType.callDtmf:
         final d = m.b['d'] as String?;
         if (d != null && d.isNotEmpty) {
-          unawaited(data.dtmf(m.b['cid'] as String? ?? '', d[0]));
+          _run(c, m, () => data.dtmf(m.b['cid'] as String? ?? '', d[0]));
         }
       case MessageType.callDial:
-        unawaited(_dial(c, m));
+        _run(c, m, () => _dial(c, m));
       case MessageType.netGet:
       case MessageType.netSet:
-        unawaited(_net(c, m));
+        _run(c, m, () => _net(c, m));
       case MessageType.selftest:
-        unawaited(_selftest(c, m));
+        _run(c, m, () => _selftest(c, m));
       case MessageType.unpair:
         if (!c.transport.dry) {
           final key = c.peerKey;
@@ -594,6 +633,61 @@ class Hub implements ConnectionListener {
         break;
     }
   }
+
+  /// Runs one fire-and-forget handler: an asynchronous failure is
+  /// logged and answered with an error reply where the message
+  /// expects one, instead of surfacing as an unhandled zone error
+  /// with no reply (finding P5).
+  void _run(LinkConnection c, Message m, Future<void> Function() run) {
+    Future<void> future;
+    try {
+      future = run();
+    } catch (e, s) {
+      AppLogger.e('hub', 'dispatch ${m.t} failed: $e\n$s');
+      _sendDispatchError(c, m, e);
+      return;
+    }
+    unawaited(future.catchError((Object e, StackTrace s) {
+      AppLogger.e('hub', 'dispatch ${m.t} failed: $e\n$s');
+      _sendDispatchError(c, m, e);
+    }));
+  }
+
+  /// Sends an error reply for a failed dispatch, when the message
+  /// is one that expects a reply (finding P5). Messages that expect
+  /// none (call controls, `sync`, `ping`) get no reply — only the
+  /// log above. The reply shape (`ok` + `err`) matches the error
+  /// replies the handlers send themselves.
+  void _sendDispatchError(LinkConnection c, Message m, Object error) {
+    final reply = _errorReplyFor(m.t);
+    if (reply == null) return;
+    try {
+      c.send(Message(reply,
+          b: {'ok': false, 'err': 'hub error: $error'}, re: m.id));
+    } catch (e) {
+      // The reply itself failed (the pipe is gone): the log above
+      // is the record.
+      AppLogger.w('hub', 'error reply for ${m.t} failed: $e');
+    }
+  }
+
+  /// The reply type a failed dispatch answers with, or `null` when
+  /// the message expects no reply. Message types are plain strings
+  /// ([Message.t]); the reply type is the message's `t` value.
+  static String? _errorReplyFor(String t) => switch (t) {
+        MessageType.smsSend => MessageType.smsResult,
+        MessageType.smsDelete => MessageType.smsDeleted,
+        MessageType.callsDelete => MessageType.callsDeleted,
+        MessageType.listsSet => MessageType.lists,
+        MessageType.contactAdd ||
+        MessageType.contactUpdate ||
+        MessageType.contactStar =>
+          MessageType.contactResult,
+        MessageType.callDial => MessageType.callDialed,
+        MessageType.netGet || MessageType.netSet => MessageType.netState,
+        MessageType.selftest => MessageType.selftestResult,
+        _ => null,
+      };
 
   Future<void> _sendSms(LinkConnection c, Message m) async {
     final req = m.id ?? 0;
@@ -1076,7 +1170,7 @@ class Hub implements ConnectionListener {
     }
     // Mirror the call into iOS CallKit (ringing makes the iPhone
     // ring; ended ends the mirrored call).
-    unawaited(callKit?.reportCall(info));
+    _mirrorCallKit(() => callKit?.reportCall(info));
     // Far wake-up: a ringing call and no link to the iPhone means the
     // app is asleep and cannot be rung over the link — Bark is the
     // only way to reach it.
@@ -1123,7 +1217,7 @@ class Hub implements ConnectionListener {
     }
     // CallKit mirrors the live list again (the `elsewhere` flags may
     // have changed with the audio move).
-    unawaited(callKit?.reconcile(liveCalls.values.toList()));
+    _mirrorCallKit(() => callKit?.reconcile(liveCalls.values.toList()));
   }
 
   bool _callWantsAudio() => liveCalls.values.any((info) =>
