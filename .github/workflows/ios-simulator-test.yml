@@ -1,0 +1,82 @@
+# Boots an iOS simulator on the macOS runner, installs the unsigned
+# simulator build, launches it, screenshots it and captures logs.
+# This is a smoke test: install + launch + first screen, no signing,
+# no Apple ID, no real device. It cannot test Bluetooth, CallKit,
+# push notifications or the camera — those need a real iPhone.
+# Runs on demand and whenever this file changes.
+
+name: iOS simulator smoke test
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/ios-simulator-test.yml'
+  workflow_dispatch:
+
+jobs:
+  simulator-test:
+    runs-on: macos-15
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: flutter
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: '3.50.1'
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Build iOS simulator app (unsigned)
+        run: flutter build ios --simulator --no-codesign
+
+      - name: Boot simulator, install, launch, screenshot
+        run: |
+          set -e
+          mkdir -p sim-test
+          # Pick any available iPhone simulator.
+          UDID=$(xcrun simctl list devices available -j | python3 -c "
+          import json,sys
+          devs=json.load(sys.stdin)['devices']
+          for rt in sorted(devs):
+              if 'iOS' not in rt: continue
+              for d in devs[rt]:
+                  if d['name'].startswith('iPhone') and d.get('isAvailable'):
+                      print(d['udid']); sys.exit(0)
+          sys.exit(1)")
+          echo "simulator: $UDID"
+          echo "$UDID" > sim-test/udid.txt
+          xcrun simctl boot "$UDID"
+          xcrun simctl bootstatus "$UDID" -b
+          # Pre-grant permissions so no prompt blocks the first screen.
+          xcrun simctl privacy "$UDID" grant all com.simbridge.sim_bridge || true
+          xcrun simctl install "$UDID" build/ios/iphonesimulator/Runner.app
+          echo "installed"
+          LAUNCH_OUT=$(xcrun simctl launch "$UDID" com.simbridge.sim_bridge)
+          echo "launch: $LAUNCH_OUT"
+          echo "$LAUNCH_OUT" > sim-test/launch.txt
+          sleep 20
+          xcrun simctl io "$UDID" screenshot sim-test/launch.png
+          # Best-effort log capture (never fails the job on its own).
+          {
+            echo "--- Runner log (last 5 min) ---"
+            xcrun simctl spawn "$UDID" log show --predicate 'process == "Runner"' --style compact --last 5m 2>&1 | tail -n 200
+            echo "--- crash check ---"
+            xcrun simctl spawn "$UDID" log show --predicate 'eventMessage CONTAINS "Runner" AND (eventMessage CONTAINS[c] "crash" OR eventMessage CONTAINS[c] "terminated" OR eventMessage CONTAINS[c] "exception")' --style compact --last 5m 2>&1 | tail -n 50
+          } > sim-test/runner-log.txt || true
+          sleep 10
+          xcrun simctl io "$UDID" screenshot sim-test/launch-plus-10s.png
+          xcrun simctl shutdown "$UDID" || true
+
+      - name: Upload smoke-test artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: sim-bridge-simulator-test
+          path: flutter/sim-test/
