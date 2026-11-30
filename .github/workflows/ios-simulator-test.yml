@@ -5,6 +5,7 @@
 # push notifications or the camera — those need a real iPhone.
 # Runs on demand and whenever this file changes.
 # Re-run 2026-11-30: verify the review-fix build launches in the simulator.
+# Re-run 2026-11-30 (2): after fixing the Swift onAction isolation error.
 
 name: iOS simulator smoke test
 

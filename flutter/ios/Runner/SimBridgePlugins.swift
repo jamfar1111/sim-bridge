@@ -117,9 +117,15 @@ final class CallKitPlugin: NSObject, FlutterPlugin {
         // main thread (AppDelegate.didInitializeImplicitFlutterEngine, during launch), so create it
         // synchronously here instead of in a Task: no Dart call can arrive before the manager exists.
         // (The `not_ready` guard in handle() stays as a safety net.)
-        instance.manager = MainActor.assumeIsolated { CallKitManager() }
-        instance.manager?.onAction = { action in
-            DispatchQueue.main.async { instance.sink?(action) }
+        // Note: the onAction wiring must live inside the same assumeIsolated block — onAction is
+        // MainActor-isolated, and register itself is nonisolated, so assigning it outside fails
+        // to compile ("can not be mutated from a nonisolated context").
+        MainActor.assumeIsolated {
+            let manager = CallKitManager()
+            manager.onAction = { action in
+                DispatchQueue.main.async { instance.sink?(action) }
+            }
+            instance.manager = manager
         }
     }
 
