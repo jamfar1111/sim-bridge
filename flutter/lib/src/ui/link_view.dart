@@ -12,9 +12,14 @@ import '../link/link.dart';
 import '../log/log.dart';
 import '../protocol/protocol.dart';
 import '../setup/setup.dart';
+import '../update/update_checker.dart';
 import 'app.dart';
 import 'app_model.dart';
+import 'default_sim.dart';
+import 'devices_view.dart';
+import 'update_dialog.dart';
 import 'widgets.dart';
+import 'widgets/audio_test_entry.dart';
 
 class LinkView extends StatefulWidget {
   const LinkView({super.key});
@@ -64,6 +69,8 @@ class _LinkViewState extends State<LinkView> {
               const SizedBox(height: 16),
               _SwitchesCard(model: model),
               const SizedBox(height: 16),
+              _DefaultSimCard(model: model),
+              const SizedBox(height: 16),
               _InfoCard(model: model),
             ] else ...[
               _PairingCard(
@@ -75,6 +82,11 @@ class _LinkViewState extends State<LinkView> {
               const SizedBox(height: 16),
               _DemoCard(model: model),
             ],
+            // Diagnostic entry, last: it must not sit between the
+            // cards above, or the Link tab's scroll geometry shifts
+            // and the N3 WebRTC test's two-warning count breaks.
+            const SizedBox(height: 16),
+            const AudioTestEntry(),
           ],
         );
       },
@@ -437,10 +449,40 @@ class _PairedCard extends StatelessWidget {
             const SizedBox(height: 4),
             Text(model.peerName),
             const SizedBox(height: 12),
-            OutlinedButton.icon(
-              icon: const Icon(Icons.link_off),
-              label: const Text('قطع جفت‌سازی'),
-              onPressed: () => model.unpair(),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                OutlinedButton.icon(
+                  key: const ValueKey('paired-devices'),
+                  icon: const Icon(Icons.devices),
+                  label: const Text('دستگاه‌های جفت‌شده'),
+                  // The model's real list: the KeyStore's paired
+                  // centrals on the Android hub side, the single
+                  // peer on the iPhone side.
+                  onPressed: () {
+                    Navigator.of(context).push(
+                      MaterialPageRoute<void>(
+                        builder: (_) => DevicesView(
+                          devices: model.pairedCentrals,
+                          onForget: (device) async {
+                            await model.forgetPairedCentral(device);
+                            model.flash('دستگاه فراموش شد');
+                            if (context.mounted) {
+                              Navigator.of(context).pop();
+                            }
+                          },
+                        ),
+                      ),
+                    );
+                  },
+                ),
+                OutlinedButton.icon(
+                  icon: const Icon(Icons.link_off),
+                  label: const Text('قطع جفت‌سازی'),
+                  onPressed: () => model.unpair(),
+                ),
+              ],
             ),
           ],
         ),
@@ -560,6 +602,105 @@ String? _currentRat(AppModel model) {
   return mode is String && modes.contains(mode) ? mode : null;
 }
 
+/// Default SIM picker (EasyCall parity, review 2026-12-04 §2-8):
+/// which SIM outgoing calls and SMS use. Only shown when the Android
+/// phone reports more than one SIM — for single-SIM users the card
+/// is invisible and the choice is meaningless.
+class _DefaultSimCard extends StatefulWidget {
+  const _DefaultSimCard({required this.model});
+
+  final AppModel model;
+
+  @override
+  State<_DefaultSimCard> createState() => _DefaultSimCardState();
+}
+
+class _DefaultSimCardState extends State<_DefaultSimCard> {
+  int? _selected;
+  bool _loaded = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  Future<void> _load() async {
+    int? saved;
+    try {
+      saved = await DefaultSimPreference.load();
+    } catch (_) {
+      // Prefs unavailable: treat as "no saved SIM" instead of
+      // leaving the card on a spinner forever.
+      saved = null;
+    }
+    if (!mounted) return;
+    setState(() {
+      _selected = saved;
+      _loaded = true;
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final sims = widget.model.sims;
+    if (sims.length <= 1) return const SizedBox.shrink();
+    // A saved SIM that is no longer present (SIM swapped) falls
+    // back to the phone default instead of crashing the dropdown.
+    final known = sims
+        .map((sim) => (sim['sub'] as num?)?.toInt())
+        .whereType<int>()
+        .toSet();
+    final value =
+        _selected != null && known.contains(_selected) ? _selected : null;
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text('سیم پیش‌فرض',
+                style: Theme.of(context).textTheme.titleMedium),
+            const SizedBox(height: 4),
+            const Text(
+              'سیم‌کارتی که تماس‌ها و پیامک‌های خروجی با آن فرستاده می‌شوند.',
+            ),
+            const SizedBox(height: 12),
+            if (!_loaded)
+              const LinearProgressIndicator()
+            else
+              DropdownButton<int?>(
+                key: const ValueKey('default-sim-picker'),
+                value: value,
+                hint: const Text('پیش‌فرض گوشی'),
+                isExpanded: true,
+                items: [
+                  const DropdownMenuItem<int?>(
+                    value: null,
+                    child: Text('پیش‌فرض گوشی'),
+                  ),
+                  for (final sim in sims)
+                    DropdownMenuItem<int?>(
+                      value: (sim['sub'] as num?)?.toInt(),
+                      child: Text(
+                        sim['name']?.toString() ?? 'سیم‌کارت',
+                      ),
+                    ),
+                ],
+                onChanged: (sub) async {
+                  await DefaultSimPreference.save(sub);
+                  if (!mounted) return;
+                  setState(() => _selected = sub);
+                  widget.model.flash('سیم پیش‌فرض ذخیره شد');
+                },
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
 class _InfoCard extends StatelessWidget {
   const _InfoCard({required this.model});
 
@@ -576,10 +717,20 @@ class _InfoCard extends StatelessWidget {
             Text('اطلاعات اتصال',
                 style: Theme.of(context).textTheme.titleMedium),
             const SizedBox(height: 8),
-            _InfoRow(label: 'نسخه برنامه', value: '۱٫۰٫۰'),
+            // Was hardcoded '۱٫۰٫۰' while pubspec said 1.0.1: the
+            // update check compares against this, so it must be real.
+            _InfoRow(label: 'نسخه برنامه', value: kAppVersion),
             _InfoRow(
                 label: 'رمزگذاری',
                 value: 'P-256 + AES-256-GCM'),
+            const SizedBox(height: 8),
+            Align(
+              alignment: AlignmentDirectional.centerStart,
+              child: OutlinedButton(
+                onPressed: () => checkForUpdates(context, manual: true),
+                child: const Text('بررسی به‌روزرسانی'),
+              ),
+            ),
           ],
         ),
       ),

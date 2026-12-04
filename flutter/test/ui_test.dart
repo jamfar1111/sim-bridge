@@ -124,6 +124,14 @@ Future<void> scrollTo(WidgetTester tester, Finder finder) async {
 }
 
 void main() {
+  // The keypad (and Contacts) dial through the default-SIM
+  // preference, whose production store is shared preferences: in
+  // tests it must be the memory store, or `load()` hits the
+  // unmocked prefs channel and the dial never runs.
+  setUp(() {
+    DefaultSimPreference.debugStore = MemoryDefaultSimStore();
+  });
+
   group('tabs', () {
     testWidgets('all five tabs render and switch',
         (WidgetTester tester) async {
@@ -171,6 +179,9 @@ void main() {
       expect(displayText(tester), '912');
 
       await tester.tap(find.byKey(const ValueKey('keypad-call')));
+      // The call handler loads the default SIM asynchronously
+      // first, so one extra pump for the dial to land.
+      await tester.pump();
       await tester.pump();
       expect(find.text('در حال تماس…'), findsOneWidget);
 

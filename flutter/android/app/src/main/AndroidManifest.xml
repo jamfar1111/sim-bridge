@@ -24,6 +24,10 @@
     <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
     <uses-permission android:name="android.permission.VIBRATE" />
 
+    <!-- Microphone: the simulated audio test (no SIM, no call) —
+         the test tone the speaker plays is captured here. -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+
     <!-- SMS + contacts + call log (mirrored to the iPhone). -->
     <uses-permission android:name="android.permission.READ_SMS" />
     <uses-permission android:name="android.permission.RECEIVE_SMS" />

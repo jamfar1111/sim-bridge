@@ -24,5 +24,7 @@ class MainActivity : FlutterActivity() {
         flutterEngine.plugins.add(SmsPlugin())
         flutterEngine.plugins.add(CallAudioPlugin())
         flutterEngine.plugins.add(LogMirrorPlugin())
+        flutterEngine.plugins.add(LanAudioPlugin())
+        flutterEngine.plugins.add(AudioTestPlugin())
     }
 }

@@ -10,6 +10,14 @@
 /// - a pair-mode HELLO repeated by the same central within 10 minutes
 ///   of a completed pairing is accepted with that pairing's token
 ///   (the central may have lost our FIN).
+/// - key rotation (protocol §6, after EasyCall): after pairing, the
+///   central's first authenticated `sync` carries `"rekey": "1"` and
+///   the stored pairing secret is replaced by the derived `next`
+///   key, so a copied QR stops working; the old secret stays
+///   accepted while the repeat grace lasts.
+/// - up to 8 paired devices are stored, each with its own secret
+///   state and timestamps; pairing a ninth forgets the
+///   least-recently-seen one.
 ///
 /// The store is loaded once with [init] (generating the own key when
 /// there is none); after that the accessors are synchronous and the
@@ -70,12 +78,20 @@ class MemoryKeyStoreBackend implements KeyStoreBackend {
 
 /// The paired peer (peripheral) this central is paired with.
 class PairedPeer {
-  const PairedPeer(this.key, this.name);
+  const PairedPeer(this.key, this.name, {this.nextKey});
 
   /// The peripheral's long-term static public key (65 bytes).
   final List<int> key;
 
   final String name;
+
+  /// The rotated pairing secret for this peer (32 bytes, see
+  /// [KeySchedule.deriveNext]), derived from the pairing token at
+  /// pairing time. `null` until the first pairing that derived one,
+  /// or for peers paired before rotation existed. Sent to the peer
+  /// implicitly: the central adds `"rekey": "1"` to its `sync` and
+  /// the peripheral replaces the stored secret with this key.
+  final List<int>? nextKey;
 }
 
 class KeyStore {
@@ -90,6 +106,12 @@ class KeyStore {
   /// A pair-mode HELLO repeated by the same central within 10
   /// minutes of a completed pairing is accepted (protocol §1).
   static const Duration repeatGrace = Duration(minutes: 10);
+
+  /// At most this many paired devices are stored (protocol §6,
+  /// same cap as EasyCall's `PairedReceivers.LIMIT`). Pairing a
+  /// ninth device forgets the least-recently-seen one; the UI
+  /// builds its device list on [pairedCentrals].
+  static const int maxPairedDevices = 8;
 
   static const String _ownKey = 'sim_bridge_own_key';
   static const String _pairedKey = 'sim_bridge_paired';
@@ -152,13 +174,36 @@ class KeyStore {
     final paired = await _backend.read(_pairedKey);
     if (paired != null) {
       final list = jsonDecode(paired) as List;
-      _paired = list
-          .map((e) => PairedCentral(
-                unb64url((e as Map)['key'] as String),
-                name: e['name'] as String? ?? 'iPhone',
-                kind: e['kind'] as String? ?? 'iphone',
-              ))
-          .toList();
+      _paired = list.map((e) {
+        final m = e as Map<String, dynamic>;
+        DateTime? at(String field) {
+          final v = m[field];
+          return v is int
+              ? DateTime.fromMillisecondsSinceEpoch(v)
+              : null;
+        }
+
+        List<int>? bytes(String field) {
+          final v = m[field];
+          if (v is! String) return null;
+          try {
+            return unb64url(v);
+          } catch (_) {
+            return null;
+          }
+        }
+
+        return PairedCentral(
+          unb64url(m['key'] as String),
+          name: m['name'] as String? ?? 'iPhone',
+          kind: m['kind'] as String? ?? 'iphone',
+          secret: bytes('secret'),
+          previousSecret: bytes('prev'),
+          pairedAt: at('pairedAt'),
+          lastSeen: at('lastSeen'),
+          rotatedAt: at('rotatedAt'),
+        );
+      }).toList();
     }
     final pairing = await _backend.read(_pairingKey);
     if (pairing != null) {
@@ -178,9 +223,19 @@ class KeyStore {
     final peer = await _backend.read(_peerKey);
     if (peer != null) {
       final map = jsonDecode(peer) as Map<String, dynamic>;
+      List<int>? nextKey;
+      final rawNext = map['nextKey'];
+      if (rawNext is String) {
+        try {
+          nextKey = unb64url(rawNext);
+        } catch (_) {
+          nextKey = null;
+        }
+      }
       _peer = PairedPeer(
         unb64url(map['key'] as String),
         map['name'] as String? ?? 'Android',
+        nextKey: nextKey,
       );
     }
     final signalling = await _backend.read(_signallingKey);
@@ -216,13 +271,44 @@ class KeyStore {
   }
 
   /// Adds (or renames) a paired central. Pairing a second device
-  /// never forgets the first.
+  /// never forgets the first — until the store holds
+  /// [maxPairedDevices] devices, when the least-recently-seen one
+  /// is forgotten to make room (protocol §6). Re-adding a known
+  /// device renames it and keeps its pairing-secret state and
+  /// timestamps; a new device is stamped with the pairing time.
   Future<void> addPairedCentral(PairedCentral central) async {
     _requireLoaded();
-    _paired = [
-      ..._paired.where((c) => !c.matches(central.staticKey)),
-      central,
-    ];
+    final now = DateTime.now();
+    final existing =
+        _paired.where((c) => c.matches(central.staticKey)).toList();
+    final kept = _paired
+        .where((c) => !c.matches(central.staticKey))
+        .toList();
+    final merged = existing.isEmpty
+        ? central.copyWith(
+            pairedAt: central.pairedAt ?? now,
+            lastSeen: central.lastSeen ?? now)
+        : central.copyWith(
+            secret: existing.first.secret,
+            previousSecret: existing.first.previousSecret,
+            pairedAt: existing.first.pairedAt ?? now,
+            lastSeen: now,
+            rotatedAt: existing.first.rotatedAt,
+          );
+    // Evict the least-recently-seen device when the cap would be
+    // exceeded (a device never seen sorts as the oldest).
+    var all = [...kept, merged];
+    if (all.length > maxPairedDevices) {
+      all.sort((a, b) {
+        final aSeen = a.lastSeen ?? a.pairedAt ??
+            DateTime.fromMillisecondsSinceEpoch(0);
+        final bSeen = b.lastSeen ?? b.pairedAt ??
+            DateTime.fromMillisecondsSinceEpoch(0);
+        return aSeen.compareTo(bSeen);
+      });
+      all = all.sublist(all.length - maxPairedDevices);
+    }
+    _paired = all;
     await _savePaired();
   }
 
@@ -246,8 +332,103 @@ class KeyStore {
                 'key': b64url(c.staticKey),
                 'name': c.name,
                 'kind': c.kind,
+                'secret':
+                    c.secret == null ? null : b64url(c.secret!),
+                'prev': c.previousSecret == null
+                    ? null
+                    : b64url(c.previousSecret!),
+                'pairedAt': c.pairedAt?.millisecondsSinceEpoch,
+                'lastSeen': c.lastSeen?.millisecondsSinceEpoch,
+                'rotatedAt': c.rotatedAt?.millisecondsSinceEpoch,
               })
           .toList()));
+
+  /// Notes that a paired central had a session, so the 8-device
+  /// eviction keeps it (see [addPairedCentral]). No-op for an
+  /// unknown key.
+  Future<void> markPairedCentralSeen(List<int> key) async {
+    _requireLoaded();
+    final i = _paired.indexWhere((c) => c.matches(key));
+    if (i < 0) return;
+    _paired[i] = _paired[i].copyWith(lastSeen: DateTime.now());
+    await _savePaired();
+  }
+
+  /// Rotates a paired device's pairing secret (protocol §6): the
+  /// stored secret becomes the derived `next` key and the old
+  /// secret is kept as the previous one while the repeat grace
+  /// lasts. Called when the device's first authenticated `sync`
+  /// carries `"rekey": "1"`.
+  ///
+  /// Idempotent: a device that already rotated is left alone, so
+  /// a repeated `rekey` (the central sends it on every `sync`
+  /// while it holds a `next` key) never rotates twice. Returns
+  /// `false` when the device is unknown or has no stored secret
+  /// (e.g. paired before rotation existed).
+  Future<bool> rotatePairedSecret(List<int> centralKey) async {
+    _requireLoaded();
+    final i = _paired.indexWhere((c) => c.matches(centralKey));
+    if (i < 0) return false;
+    final current = _paired[i];
+    final secret = current.secret;
+    if (secret == null) return false;
+    if (current.previousSecret != null) return true;
+    _paired[i] = current.copyWith(
+      previousSecret: secret,
+      secret: KeySchedule.deriveNext(secret),
+      lastSeen: DateTime.now(),
+      rotatedAt: DateTime.now(),
+    );
+    await _savePaired();
+    return true;
+  }
+
+  /// The PSKs a pair-mode HELLO from [centralKey] may prove, in
+  /// trial order (protocol §6): the device's current pairing
+  /// secret, its previous secret while the repeat grace lasts, and
+  /// the derived `next` key — accepted even before the rotation is
+  /// confirmed, so a lost `rekey` sync never locks the peer out.
+  /// While pairing is open the open token is the only candidate
+  /// (any central may pair). An empty list means pairing is closed
+  /// for this central.
+  List<List<int>> pskCandidatesFor(List<int> centralKey) {
+    _requireLoaded();
+    final open = currentToken;
+    if (open != null) return [open];
+    final out = <List<int>>[];
+    void add(List<int>? key) {
+      if (key != null && !out.any((e) => bytesEqual(e, key))) {
+        out.add(key);
+      }
+    }
+
+    final i = _paired.indexWhere((c) => c.matches(centralKey));
+    if (i >= 0) {
+      final rec = _paired[i];
+      add(rec.secret);
+      if (rec.previousSecret != null &&
+          rec.rotatedAt != null &&
+          DateTime.now().difference(rec.rotatedAt!) < repeatGrace) {
+        add(rec.previousSecret);
+      }
+      if (rec.secret != null) add(KeySchedule.deriveNext(rec.secret!));
+    }
+    add(_graceTokenFor(centralKey));
+    return out;
+  }
+
+  /// The last pairing's token for [centralKey], within the repeat
+  /// grace — the same rule [tokenFor] applies.
+  List<int>? _graceTokenFor(List<int> centralKey) {
+    if (_lastPairingCentral != null &&
+        bytesEqual(_lastPairingCentral!, centralKey) &&
+        _lastPairingToken != null &&
+        _lastPairingCompletedAt != null &&
+        DateTime.now().difference(_lastPairingCompletedAt!) < repeatGrace) {
+      return _lastPairingToken;
+    }
+    return null;
+  }
 
   /// Opens pairing: a fresh 16-byte token, valid 5 minutes, one use.
   /// Returns the QR code to show on the Android phone.
@@ -308,6 +489,19 @@ class KeyStore {
             'token': b64url(token),
             'completedAt': _lastPairingCompletedAt!.millisecondsSinceEpoch,
           }));
+      // The pairing token becomes this device's current pairing
+      // secret (protocol §6) — unless it already has one: a repeat
+      // completion after a rotation must never clobber the rotated
+      // `next` key with the old token.
+      final i = _paired.indexWhere((c) => c.matches(centralKey));
+      if (i >= 0 && _paired[i].secret == null) {
+        _paired[i] = _paired[i].copyWith(
+          secret: List<int>.of(token),
+          pairedAt: _paired[i].pairedAt ?? _lastPairingCompletedAt,
+          lastSeen: _lastPairingCompletedAt,
+        );
+        await _savePaired();
+      }
       // The same token seeds the signalling HMAC key (finding N6):
       // from now on this phone authenticates signalling messages.
       _signallingKeyValue = P256.sha256([token]);
@@ -340,13 +534,22 @@ class KeyStore {
     return _peer;
   }
 
-  /// Remembers the paired peripheral.
-  Future<void> savePeer(List<int> key, String name) async {
+  /// Remembers the paired peripheral. [nextKey] is the rotated
+  /// pairing secret derived from the pairing token at pairing time
+  /// (protocol §6, see [LinkClient.pairNextKey]); the caller passes
+  /// it so the central keeps the key the peripheral will rotate to.
+  Future<void> savePeer(List<int> key, String name,
+      {List<int>? nextKey}) async {
     _requireLoaded();
-    _peer = PairedPeer(List<int>.of(key), name);
+    _peer = PairedPeer(List<int>.of(key), name,
+        nextKey: nextKey == null ? null : List<int>.of(nextKey));
     await _backend.write(
         _peerKey,
-        jsonEncode({'key': b64url(key), 'name': name}));
+        jsonEncode({
+          'key': b64url(key),
+          'name': name,
+          'nextKey': nextKey == null ? null : b64url(nextKey),
+        }));
   }
 
   /// Forgets the paired peripheral.

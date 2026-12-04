@@ -7,6 +7,8 @@ import 'package:material_ui/material_ui.dart';
 import '../protocol/protocol.dart';
 import 'app.dart';
 import 'app_model.dart';
+import 'default_sim.dart';
+import 'empty_state.dart';
 import 'messages_view.dart';
 import 'widgets.dart';
 
@@ -56,7 +58,17 @@ class _ContactsViewState extends State<ContactsView> {
               child: RefreshIndicator(
                 onRefresh: model.refreshLocalData,
                 child: contacts.isEmpty
-                    ? const EmptyRefreshable(label: 'مخاطبی پیدا نشد')
+                    ? RefreshableEmptyState(
+                        icon: q.isEmpty
+                            ? Icons.contacts_outlined
+                            : Icons.search_off,
+                        title: q.isEmpty
+                            ? 'مخاطبی نیست'
+                            : 'نتیجه‌ای پیدا نشد',
+                        subtitle: q.isEmpty
+                            ? 'پس از دادن دسترسی به مخاطبین، فهرست اینجا نمایش داده می‌شود.'
+                            : '«$q» در مخاطبین نیست؛ عبارت دیگری را امتحان کنید.',
+                      )
                     : ListView(
                         physics: const AlwaysScrollableScrollPhysics(),
                         children: [
@@ -147,9 +159,21 @@ class _ContactRow extends StatelessWidget {
             ListTile(
               leading: const Icon(Icons.call),
               title: const Text('تماس'),
-              onTap: () {
+              onTap: () async {
                 Navigator.of(context).pop();
-                if (phone.isNotEmpty) model.dial(phone);
+                if (phone.isNotEmpty) {
+                  // Dial on the user's default SIM (link tab setting);
+                  // `null` means the phone's own default SIM. A prefs
+                  // failure must never block the call — fall back to
+                  // the phone default.
+                  int? sub;
+                  try {
+                    sub = await DefaultSimPreference.load();
+                  } catch (_) {
+                    sub = null;
+                  }
+                  model.dial(phone, sub: sub);
+                }
               },
             ),
             ListTile(

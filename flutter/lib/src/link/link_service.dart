@@ -36,6 +36,7 @@ import 'connection.dart';
 import 'hub.dart';
 import 'hub_data.dart';
 import 'key_store.dart';
+import 'lan_audio.dart';
 import 'transport.dart';
 import 'webrtc_transport.dart';
 
@@ -49,6 +50,7 @@ class AndroidLinkService {
     this.farWake,
     this.deviceName = 'Android',
     Stream<BleEvent>? bleEvents,
+    this.lanAudio,
   }) : _bleEvents = bleEvents ?? ble.events;
 
   final BleLink ble;
@@ -62,6 +64,14 @@ class AndroidLinkService {
   final String deviceName;
 
   final Stream<BleEvent> _bleEvents;
+
+  /// LAN audio (near mode): the UDP engine, attached to the Hub's
+  /// audio session so call audio can move off BLE while the Wi-Fi
+  /// route is up. Injected in tests (with an injected event stream,
+  /// so no platform channel is touched); created on demand
+  /// otherwise. A missing plugin degrades to BLE-only, like
+  /// [LanAudioLink] itself.
+  LanAudioLink? lanAudio;
 
   ChannelHubData? _data;
   Hub? _hub;
@@ -126,14 +136,30 @@ class AndroidLinkService {
       AppLogger.i('link', 'paired with ${c.name}');
       final key = c.peerKey;
       if (key != null) {
-        unawaited(keyStore.addPairedCentral(
-          PairedCentral(key, name: c.name, kind: c.kind),
-        ));
+        // The model rebuilds its paired list from the KeyStore on
+        // the next Hub refresh (see `AppModel._syncFromHub`): fire
+        // one once the central is stored, so the Link tab and the
+        // Devices screen pick the new pairing up live.
+        unawaited(keyStore
+            .addPairedCentral(
+              PairedCentral(key, name: c.name, kind: c.kind),
+            )
+            .then((_) => hub.refresh()));
         unawaited(keyStore.completePairing(key));
       }
     };
+    // Key rotation (protocol §6): the peer's first authenticated
+    // `sync` asks for the pairing secret to be replaced by the
+    // derived `next` key, so a copied QR stops working.
+    hub.onRekey = (key) {
+      unawaited(keyStore.rotatePairedSecret(key));
+    };
     hub.onSessionUp = (c) {
       AppLogger.i('link', 'session up (${c.transport.address})');
+      final pk = c.peerKey;
+      if (pk != null) {
+        unawaited(keyStore.markPairedCentralSeen(pk));
+      }
       // LE lifecycle only: a WebRTC session's address is the 64-hex
       // signalling room id, not a BLE address, so `setLinked` /
       // `holdLe` with it are meaningless (finding P1).
@@ -170,6 +196,12 @@ class AndroidLinkService {
     };
     _data = data;
     _hub = hub;
+    // LAN audio (near mode): the UDP engine on the audio session.
+    // The Hub offers it to a peer that announced `'lan_audio': '1'`
+    // in its `sync` (see `Hub._maybeOfferLanAudio`); until then the
+    // engine is idle and audio stays on BLE.
+    lanAudio ??= LanAudioLink();
+    hub.audio.attachLanAudio(lanAudio);
     hub.startTimers();
     // Re-arm the airplane fail-safe if the app was killed while
     // airplane mode was on (finding N10).
@@ -242,6 +274,9 @@ class AndroidLinkService {
     _currentTransport?.close();
     _currentTransport = null;
     await ble.stopAdvertising().catchError((_) {});
+    final lan = lanAudio;
+    lanAudio = null;
+    await lan?.dispose();
     final hub = _hub;
     _hub = null;
     _data = null;
@@ -302,6 +337,7 @@ class AndroidLinkService {
         pairedCentrals: keyStore.pairedCentrals,
         openToken: keyStore.currentToken,
         tokenFor: keyStore.tokenFor,
+        pskCandidatesFor: keyStore.pskCandidatesFor,
       ),
     );
     // The peer restarted on the same pipe: replay its HELLO on a

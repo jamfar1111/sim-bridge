@@ -9,6 +9,8 @@ import UIKit
 /// - `com.simbridge/ble` + `com.simbridge/ble/events` — BLE central (see `BleCentral`).
 /// - `com.simbridge/callkit` + `com.simbridge/callkit/events` — CallKit (see `CallKitManager`).
 /// - `com.simbridge/audio` + `com.simbridge/audio/events` — call audio engine (see `CallAudioEngine`).
+/// - `com.simbridge/lan_audio` + `com.simbridge/lan_audio/events` — LAN audio (see `LanAudio`).
+/// - `com.simbridge/audio_test` + `com.simbridge/audio_test/events` — simulated audio test (see `AudioTestEngine`).
 
 // MARK: - BLE
 

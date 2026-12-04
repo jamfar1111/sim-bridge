@@ -5,6 +5,7 @@ library;
 import 'package:material_ui/material_ui.dart';
 
 import 'app.dart';
+import 'default_sim.dart';
 
 class KeypadView extends StatefulWidget {
   const KeypadView({super.key});
@@ -67,8 +68,13 @@ class _KeypadViewState extends State<KeypadView> {
             key: const ValueKey('keypad-call'),
             onPressed: _number.isEmpty
                 ? null
-                : () {
-                    model.dial(_number);
+                : () async {
+                    // Dial on the user's default SIM (EasyCall
+                    // parity, review 2026-12-04 §2-8): the saved
+                    // choice, or the phone's own default when none
+                    // is saved. Same pattern as the Contacts tab.
+                    final sub = await DefaultSimPreference.load();
+                    model.dial(_number, sub: sub);
                     setState(() => _number = '');
                   },
             backgroundColor: Colors.green,

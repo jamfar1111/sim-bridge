@@ -45,7 +45,7 @@ extension SetupItemX on SetupItem {
   String get hintFa {
     switch (this) {
       case SetupItem.permissions:
-        return 'بلوتوث، پیامک، مخاطبین، تماس، اعلان، دوربین';
+        return 'بلوتوث، پیامک، مخاطبین، تماس، اعلان، دوربین، میکروفون';
       case SetupItem.bluetooth:
         return 'برای تبلیغ بلوتوث و پیدا شدن توسط آیفون';
       case SetupItem.dialer:
@@ -67,6 +67,10 @@ const List<ph.Permission> setupRuntimePermissions = <ph.Permission>[
   ph.Permission.phone,
   ph.Permission.notification,
   ph.Permission.camera,
+  // The simulated audio test captures the microphone (its test
+  // tone); without this the test fails cleanly with "microphone
+  // permission not granted".
+  ph.Permission.microphone,
 ];
 
 /// The runtime-permission surface [AndroidSetup] talks to, so tests

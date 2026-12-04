@@ -57,6 +57,15 @@ abstract final class Proto {
   static const String transcriptLabel = 'TETHER-HS-1';
   static const String hkdfInfo = 'tether/1 keys';
 
+  /// HKDF info label for the rotated pairing secret ("next key",
+  /// protocol §6). Same `tether/1` namespace as [hkdfInfo]; we
+  /// deliberately do not copy EasyCall's `xcall/v1/next` label —
+  /// different protocol, different namespace.
+  static const String nextKeyInfo = 'tether/1 next';
+
+  /// Domain separator hashed into the salt of [KeySchedule.deriveNext].
+  static const String nextKeySaltLabel = 'tether/1 next salt';
+
   /// A session never sends 2^32 records; it reconnects instead.
   static const int maxRecords = 1 << 32;
 }
@@ -219,6 +228,36 @@ abstract final class KeySchedule {
     );
     return SessionKeys(th, okm.sublist(0, 32), okm.sublist(32, 64));
   }
+
+  /// Derives the rotated pairing secret ("next key") from a pairing
+  /// token (protocol §6).
+  ///
+  /// Both sides know the token — the central from the QR code, the
+  /// peripheral because it generated it — so both derive the same
+  /// `next` without ever sending it:
+  ///
+  /// ```
+  /// next = HKDF-SHA256(
+  ///   salt = SHA-256("tether/1 next salt"),
+  ///   ikm  = token,
+  ///   info = "tether/1 next",
+  ///   L    = 32)
+  /// ```
+  ///
+  /// The derivation deliberately does not depend on the handshake
+  /// transcript: the peripheral must be able to accept the `next`
+  /// key as a pair-mode PSK before any session exists (a lost
+  /// `rekey` sync must never lock the peer out), and the central
+  /// must be able to compute it from the QR token alone.
+  static List<int> deriveNext(List<int> token) {
+    final salt = P256.sha256([utf8.encode(Proto.nextKeySaltLabel)]);
+    return P256.hkdf(
+      salt,
+      token,
+      utf8.encode(Proto.nextKeyInfo),
+      32,
+    );
+  }
 }
 
 /// HELLO body (C → P), 148 bytes:
@@ -365,9 +404,21 @@ class SecureSession {
 /// A central (iPhone/Mac) that completed pairing with this peripheral.
 /// Mirrors Tether's `Keys.Central` (link/Keys.kt): pairing a second
 /// device never forgets the first.
+///
+/// Per-device metadata (protocol §6): up to [KeyStore.maxPairedDevices]
+/// centrals are stored, each with its own pairing-secret state
+/// ([secret] / [previousSecret]) and timestamps for the device list.
+/// All metadata fields are optional so records written before key
+/// rotation existed still load (with `null` state).
 class PairedCentral {
   const PairedCentral(this.staticKey,
-      {this.name = 'iPhone', this.kind = 'iphone'});
+      {this.name = 'iPhone',
+      this.kind = 'iphone',
+      this.secret,
+      this.previousSecret,
+      this.pairedAt,
+      this.lastSeen,
+      this.rotatedAt});
 
   /// The central's long-term static public key (65 bytes).
   final List<int> staticKey;
@@ -375,7 +426,54 @@ class PairedCentral {
   final String name;
   final String kind;
 
+  /// The current pairing secret for this device: the pairing token
+  /// (16 bytes) until the first `rekey` sync rotates it, then the
+  /// derived `next` key (32 bytes, see [KeySchedule.deriveNext]).
+  /// `null` for records written before rotation existed, or before
+  /// the pairing completed.
+  final List<int>? secret;
+
+  /// The pre-rotation secret, kept while the repeat grace lasts so
+  /// a pair-mode HELLO proving the old token is still accepted
+  /// (a lost `rekey` sync must never lock the peer out).
+  final List<int>? previousSecret;
+
+  /// When this device paired.
+  final DateTime? pairedAt;
+
+  /// When this device last had a session (drives the 8-device
+  /// eviction: the least-recently-seen device goes first).
+  final DateTime? lastSeen;
+
+  /// When the secret was rotated, or `null` when it never was.
+  final DateTime? rotatedAt;
+
   bool matches(List<int> key) => bytesEqual(staticKey, key);
+
+  /// A copy with selected fields replaced (metadata updates never
+  /// touch the static key, name or kind unless asked).
+  PairedCentral copyWith({
+    String? name,
+    String? kind,
+    List<int>? secret,
+    List<int>? previousSecret,
+    DateTime? pairedAt,
+    DateTime? lastSeen,
+    DateTime? rotatedAt,
+    bool clearPreviousSecret = false,
+  }) =>
+      PairedCentral(
+        staticKey,
+        name: name ?? this.name,
+        kind: kind ?? this.kind,
+        secret: secret ?? this.secret,
+        previousSecret: clearPreviousSecret
+            ? null
+            : (previousSecret ?? this.previousSecret),
+        pairedAt: pairedAt ?? this.pairedAt,
+        lastSeen: lastSeen ?? this.lastSeen,
+        rotatedAt: rotatedAt ?? this.rotatedAt,
+      );
 }
 
 /// Peripheral (Android) side of the handshake.
@@ -393,7 +491,18 @@ class PeripheralHandshake {
 
   Hello? hello;
   SessionKeys? keys;
-  SecureSession? _session;
+
+  /// One session per candidate pair-mode PSK (see [receiveHello]):
+  /// the FIN is tried against each in turn, so both the current
+  /// and the next/previous pairing secret are accepted.
+  List<SecureSession>? _candidateSessions;
+  List<List<int>>? _candidatePsks;
+
+  /// The PSK that verified the central's FIN, once the handshake
+  /// completed (`null` before that, or in resume mode where no PSK
+  /// is used). With several candidates this tells the caller whether
+  /// the current or the previous/next pairing secret was used.
+  List<int>? acceptedPsk;
 
   /// Handles a HELLO record.
   ///
@@ -407,6 +516,15 @@ class PeripheralHandshake {
   /// lookup returning the open pairing token, or — for a short window
   /// after a pairing completed — that pairing's token for the same
   /// central only.
+  ///
+  /// Pair mode with [pskCandidatesFor] accepts several PSKs for one
+  /// HELLO (protocol §6): the peripheral derives one session per
+  /// candidate and [receiveFinish] tries each until the central's
+  /// FIN verifies. The caller passes the ordered candidates — the
+  /// current pairing secret first, then the previous one (while the
+  /// repeat grace lasts) and the derived `next` key — so a lost
+  /// `rekey` sync never locks the peer out. When [pskCandidatesFor]
+  /// is `null` the single-token path above is used unchanged.
   /// Returns HELLO_ACK, or REJECT (unknown device / pairing closed /
   /// bad version).
   Record receiveHello(
@@ -415,6 +533,7 @@ class PeripheralHandshake {
     List<int>? Function(List<int> centralKey)? tokenFor,
     List<int>? pairedStaticKey,
     List<int>? openToken,
+    List<List<int>> Function(List<int> centralKey)? pskCandidatesFor,
   }) {
     if (record.kind != RecordKind.hello) {
       throw const HandshakeException('expected HELLO');
@@ -430,19 +549,28 @@ class PeripheralHandshake {
     bool isKnown(List<int> key) =>
         pairedCentrals.any((c) => c.matches(key)) ||
         (pairedStaticKey != null && bytesEqual(pairedStaticKey, key));
-    final List<int> psk;
+    final List<List<int>> candidates;
     if (parsed.mode == Proto.modeResume) {
       if (!isKnown(parsed.staticKey)) {
         return Record(RecordKind.reject, [RejectReason.unknownDevice]);
       }
-      psk = const [];
+      // Resume mode uses an empty PSK; a single candidate keeps
+      // the code below uniform.
+      candidates = const [[]];
     } else {
-      final token =
-          tokenFor != null ? tokenFor(parsed.staticKey) : openToken;
-      if (token == null) {
+      if (pskCandidatesFor != null) {
+        candidates = pskCandidatesFor(parsed.staticKey);
+      } else if (tokenFor != null) {
+        final token = tokenFor(parsed.staticKey);
+        candidates = token == null ? const [] : [token];
+      } else if (openToken != null) {
+        candidates = [openToken];
+      } else {
+        candidates = const [];
+      }
+      if (candidates.isEmpty) {
         return Record(RecordKind.reject, [RejectReason.pairingClosed]);
       }
-      psk = token;
     }
     final ack = concatBytes([
       [Proto.version],
@@ -453,25 +581,50 @@ class PeripheralHandshake {
     final dh2 = P256.ecdh(staticKey, parsed.ephemeral);
     final dh3 = P256.ecdh(_ephemeral, parsed.staticKey);
     final th = KeySchedule.transcript(record.body, ack);
-    final derived = KeySchedule.derive(dh1, dh2, dh3, psk, th);
-    keys = derived;
-    _session = SecureSession(derived.p2c, derived.c2p);
+    // The HELLO_ACK does not depend on the PSK, so every candidate
+    // shares it; only the session keys differ.
+    final sessions = <SecureSession>[];
+    SessionKeys? first;
+    for (final psk in candidates) {
+      final derived = KeySchedule.derive(dh1, dh2, dh3, psk, th);
+      first ??= derived;
+      sessions.add(SecureSession(derived.p2c, derived.c2p));
+    }
+    keys = first;
+    _candidateSessions = sessions;
+    _candidatePsks = candidates;
     return Record(RecordKind.helloAck, ack);
   }
 
   /// Verifies the central's FIN; returns the session and our FIN record.
+  ///
+  /// Each candidate session is tried in order until one opens the
+  /// FIN (wrong-PSK trials fail authentication without advancing any
+  /// counter, so they are side-effect free). [acceptedPsk] records
+  /// which PSK verified it.
   (SecureSession, Record) receiveFinish(Record record) {
-    final session = _session;
     final derived = keys;
-    if (session == null || derived == null) {
+    final sessions = _candidateSessions;
+    final psks = _candidatePsks;
+    if (derived == null || sessions == null || psks == null) {
       throw const HandshakeException('no hello');
     }
-    final (channel, payload) = session.open(record);
-    if (channel != Proto.channelFinish ||
-        !bytesEqual(payload, derived.th)) {
-      throw const HandshakeException('finish mismatch');
+    SessionException? lastFailure;
+    for (var i = 0; i < sessions.length; i++) {
+      final session = sessions[i];
+      try {
+        final (channel, payload) = session.open(record);
+        if (channel != Proto.channelFinish ||
+            !bytesEqual(payload, derived.th)) {
+          throw const HandshakeException('finish mismatch');
+        }
+        acceptedPsk = psks[i];
+        return (session, session.seal(Proto.channelFinish, derived.th));
+      } on SessionException catch (e) {
+        lastFailure = e;
+      }
     }
-    return (session, session.seal(Proto.channelFinish, derived.th));
+    throw lastFailure ?? const HandshakeException('no hello');
   }
 }
 

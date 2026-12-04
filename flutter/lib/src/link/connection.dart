@@ -37,6 +37,7 @@ class PeripheralKeys {
     this.pairedCentrals = const [],
     this.openToken,
     this.tokenFor,
+    this.pskCandidatesFor,
   });
 
   /// This phone's long-term static P-256 key pair.
@@ -50,6 +51,13 @@ class PeripheralKeys {
 
   /// Per-central token lookup (see `PeripheralHandshake.receiveHello`).
   final List<int>? Function(List<int> centralKey)? tokenFor;
+
+  /// Per-central candidate PSKs for a pair-mode HELLO, in trial
+  /// order (protocol §6): the current pairing secret, the previous
+  /// one while the repeat grace lasts, and the derived `next` key.
+  /// Preferred over [tokenFor] when set; both come from the
+  /// [KeyStore].
+  final List<List<int>> Function(List<int> centralKey)? pskCandidatesFor;
 }
 
 /// Keys the central side needs for the handshake.
@@ -142,6 +150,19 @@ abstract class LinkConnection {
   /// the Android side can push a wake-up alert when the link is down.
   /// Null when the peer never sent one.
   String? barkKey;
+
+  /// The peer announced LAN-audio support in its `sync` client
+  /// object (`'lan_audio': '1'`, see `LanAudioCapability` in
+  /// `lan_audio.dart`): its side can do the UDP offer exchange.
+  /// Recorded by the Hub's `sync` handler; the link service only
+  /// offers LAN audio to a peer that announced it.
+  bool lanAudio = false;
+
+  /// The peer answered our `lan.offer` (its side connected to the
+  /// UDP route and is probing). Recorded by the Hub's `lan.answer`
+  /// handler; the listener does not need the answer to start
+  /// probing, but it confirms the connector is ready.
+  bool lanAnswered = false;
 
   /// Last user action (answer, dial, take) from this peer, for choosing
   /// where call audio goes.
@@ -375,6 +396,7 @@ class PeripheralConnection extends LinkConnection {
                 pairedCentrals: keys.pairedCentrals,
                 tokenFor: keys.tokenFor,
                 openToken: keys.openToken,
+                pskCandidatesFor: keys.pskCandidatesFor,
               )
             : Record(RecordKind.reject, [RejectReason.busy]);
         _sendRaw(reply);

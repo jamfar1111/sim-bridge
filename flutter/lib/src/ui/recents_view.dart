@@ -7,6 +7,7 @@ import 'package:material_ui/material_ui.dart';
 import '../protocol/protocol.dart';
 import 'app.dart';
 import 'app_model.dart';
+import 'empty_state.dart';
 import 'widgets.dart';
 
 class RecentsView extends StatelessWidget {
@@ -22,7 +23,12 @@ class RecentsView extends StatelessWidget {
         return RefreshIndicator(
           onRefresh: model.refreshLocalData,
           child: recents.isEmpty
-              ? const EmptyRefreshable(label: 'هنوز تماسی نیست')
+              ? const RefreshableEmptyState(
+                  icon: Icons.call_outlined,
+                  title: 'هنوز تماسی نیست',
+                  subtitle:
+                      'تماس‌های ورودی، خروجی و ازدست‌رفته اینجا نمایش داده می‌شوند.',
+                )
               : ListView.separated(
                   physics: const AlwaysScrollableScrollPhysics(),
                   itemCount: recents.length,

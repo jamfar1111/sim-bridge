@@ -17,5 +17,7 @@ import UIKit
     if let r = registry.registrar(forPlugin: "BlePlugin") { BlePlugin.register(with: r) }
     if let r = registry.registrar(forPlugin: "CallKitPlugin") { CallKitPlugin.register(with: r) }
     if let r = registry.registrar(forPlugin: "AudioPlugin") { AudioPlugin.register(with: r) }
+    if let r = registry.registrar(forPlugin: "LanAudioPlugin") { LanAudioPlugin.register(with: r) }
+    if let r = registry.registrar(forPlugin: "AudioTestPlugin") { AudioTestPlugin.register(with: r) }
   }
 }

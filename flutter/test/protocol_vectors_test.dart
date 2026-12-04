@@ -134,6 +134,54 @@ void main() {
     });
   });
 
+  group('rekey vectors', () {
+    test('deriveNext and the next-PSK handshake match the vector', () {
+      final r = vectors['rekey'] as Map<String, dynamic>;
+      final token = unhex(r['token'] as String);
+      final next = KeySchedule.deriveNext(token);
+      expect(hexEncode(next), r['next']);
+      expect(hexEncode(KeySchedule.deriveNext(next)), r['next_next']);
+      expect(next, isNot(token));
+
+      final sP = P256.keyPairFromScalar(
+          unhex(r['s_P_priv'] as String), unhex(r['S_P'] as String));
+      final eP = keyPair(r, 'e_P_priv', 'E_P');
+      final sC = keyPair(r, 's_C_priv', 'S_C');
+      final eC = keyPair(r, 'e_C_priv', 'E_C');
+
+      // The central pairs with the derived `next` key as its PSK;
+      // the peripheral accepts both the token and `next`.
+      final c = CentralHandshake(sC, unhex(r['S_P'] as String),
+          token: next, ephemeral: eC, nonce: unhex(r['n_C'] as String));
+      final hello = c.hello();
+      expect(hexEncode(hello.encoded()), r['hello_record']);
+      final p = PeripheralHandshake(sP,
+          ephemeral: eP, nonce: unhex(r['n_P'] as String));
+      final ack = p.receiveHello(hello,
+          pskCandidatesFor: (_) => [token, next]);
+      expect(hexEncode(ack.encoded()), r['hello_ack_record']);
+      expect(hexEncode(p.keys!.th), r['th']);
+      final (cs, fin) = c.receive(ack);
+      expect(hexEncode(c.keys!.c2p), r['k_c2p']);
+      expect(hexEncode(c.keys!.p2c), r['k_p2c']);
+      expect(hexEncode(fin.encoded()), r['fin_c2p_record']);
+      final (ps, pfin) = p.receiveFinish(fin);
+      expect(hexEncode(pfin.encoded()), r['fin_p2c_record']);
+      expect(bytesEqual(p.acceptedPsk!, next), isTrue);
+      c.verifyFinish(cs, pfin);
+
+      // First sealed control record after FIN: a `sync` with rekey=1.
+      final (channel, payload) =
+          ps.open(single(unhex(r['c2p_ctr1_record'] as String)));
+      expect(channel, Proto.channelControl);
+      expect(hexEncode([channel, ...payload]), r['c2p_ctr1_plain']);
+      expect(String.fromCharCodes(payload), r['sync_json']);
+      final msg = Message.parse(payload);
+      expect(msg.t, MessageType.sync);
+      expect(msg.b['rekey'], '1');
+    });
+  });
+
   group('loopback', () {
     test('50 messages, replay rejected, tamper rejected', () {
       final sP = P256.generate();

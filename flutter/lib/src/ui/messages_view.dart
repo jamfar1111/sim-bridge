@@ -8,7 +8,25 @@ import 'package:flutter/services.dart' show Clipboard, ClipboardData;
 import '../protocol/protocol.dart';
 import 'app.dart';
 import 'app_model.dart';
+import 'default_sim.dart';
+import 'empty_state.dart';
 import 'widgets.dart';
+
+/// Send status of an outgoing SMS, from its `box` value
+/// (protocol/messages.dart: 1 inbox, 2 sent, 3 draft, 4 outbox,
+/// 5 failed, 6 queued). Returns `null` for inbox messages, which
+/// carry no send status.
+String? smsSendStatusLabel(Sms message) {
+  if (message.box == 1) return null;
+  return switch (message.box) {
+    2 => 'ارسال شد',
+    3 => 'پیش‌نویس',
+    4 => 'در حال ارسال…',
+    5 => 'ارسال نشد',
+    6 => 'در صف ارسال',
+    _ => null,
+  };
+}
 
 class MessagesView extends StatelessWidget {
   const MessagesView({super.key});
@@ -38,7 +56,12 @@ class MessagesView extends StatelessWidget {
         return RefreshIndicator(
           onRefresh: model.refreshLocalData,
           child: conversations.isEmpty
-              ? const EmptyRefreshable(label: 'پیامی نیست')
+              ? const RefreshableEmptyState(
+                  icon: Icons.message_outlined,
+                  title: 'پیامی نیست',
+                  subtitle:
+                      'پیامک‌های گوشی اینجا نمایش داده می‌شوند؛ برای تازه‌سازی، صفحه را پایین بکشید.',
+                )
               : ListView.separated(
                   physics: const AlwaysScrollableScrollPhysics(),
                   itemCount: conversations.length,
@@ -154,15 +177,23 @@ class _ThreadViewState extends State<ThreadView> {
           body: Column(
             children: [
               Expanded(
-                child: ListView.builder(
-                  controller: _scroll,
-                  padding: const EdgeInsets.all(12),
-                  itemCount: messages.length,
-                  itemBuilder: (context, i) {
-                    final m = messages[i];
-                    return _MessageBubble(message: m, model: model);
-                  },
-                ),
+                child: messages.isEmpty
+                    ? const Center(
+                        child: EmptyState(
+                          icon: Icons.chat_bubble_outline,
+                          title: 'هنوز پیامی نیست',
+                          subtitle: 'اولین پیام را بنویسید.',
+                        ),
+                      )
+                    : ListView.builder(
+                        controller: _scroll,
+                        padding: const EdgeInsets.all(12),
+                        itemCount: messages.length,
+                        itemBuilder: (context, i) {
+                          final m = messages[i];
+                          return _MessageBubble(message: m, model: model);
+                        },
+                      ),
               ),
               SafeArea(
                 top: false,
@@ -203,10 +234,19 @@ class _ThreadViewState extends State<ThreadView> {
     );
   }
 
-  void _send(AppModel model, String address) {
+  void _send(AppModel model, String address) async {
     final text = _controller.text;
     if (text.trim().isEmpty) return;
-    model.sendSms(address, text, thread: widget.thread);
+    // Send on the user's default SIM (EasyCall parity, review
+    // 2026-12-04 §2-8); null means the phone's own default. A
+    // prefs failure must never block sending, so fall back to null.
+    int? sub;
+    try {
+      sub = await DefaultSimPreference.load();
+    } catch (_) {
+      sub = null;
+    }
+    model.sendSms(address, text, thread: widget.thread, sub: sub);
     _controller.clear();
   }
 }
@@ -221,6 +261,7 @@ class _MessageBubble extends StatelessWidget {
   Widget build(BuildContext context) {
     final outgoing = message.box != 1;
     final code = OtpExtractor.extract(message.body);
+    final statusLabel = smsSendStatusLabel(message);
     final bubbleColor = outgoing
         ? Theme.of(context).colorScheme.primaryContainer
         : Theme.of(context).colorScheme.surfaceContainerHighest;
@@ -241,10 +282,67 @@ class _MessageBubble extends StatelessWidget {
           children: [
             Text(message.body),
             const SizedBox(height: 2),
-            Text(
-              shortTime(message.date),
-              style: Theme.of(context).textTheme.bodySmall,
+            Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  shortTime(message.date),
+                  style: Theme.of(context).textTheme.bodySmall,
+                ),
+                if (statusLabel != null) ...[
+                  const SizedBox(width: 6),
+                  _SendStatusIcon(box: message.box),
+                  const SizedBox(width: 2),
+                  Flexible(
+                    child: Text(
+                      statusLabel,
+                      style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                            color: message.box == 5
+                                ? Theme.of(context).colorScheme.error
+                                : Theme.of(context)
+                                    .textTheme
+                                    .bodySmall
+                                    ?.color,
+                          ),
+                    ),
+                  ),
+                ],
+              ],
             ),
+            // Failed sends can be retried: re-sends the same text to
+            // the same address (the model owns the send path). The
+            // failed bubble stays until the next sync reports the
+            // resent message; the new sent bubble appears at once.
+            if (message.box == 5) ...[
+              const SizedBox(height: 4),
+              TextButton.icon(
+                key: ValueKey('sms-retry-${message.id}'),
+                icon: const Icon(Icons.refresh, size: 16),
+                label: const Text('تلاش دوباره'),
+                style: TextButton.styleFrom(
+                  padding: EdgeInsets.zero,
+                  minimumSize: Size.zero,
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                ),
+                onPressed: () async {
+                  // Retry on the user's default SIM, like the send
+                  // box; a prefs failure falls back to the phone
+                  // default instead of blocking the retry.
+                  int? sub;
+                  try {
+                    sub = await DefaultSimPreference.load();
+                  } catch (_) {
+                    sub = null;
+                  }
+                  model.sendSms(
+                    message.addr,
+                    message.body,
+                    thread: message.thread,
+                    sub: sub,
+                  );
+                },
+              ),
+            ],
             if (code != null) ...[
               const SizedBox(height: 6),
               OutlinedButton.icon(
@@ -265,5 +363,41 @@ class _MessageBubble extends StatelessWidget {
         ),
       ),
     );
+  }
+}
+
+/// Small status glyph next to an outgoing bubble's send status:
+/// check for sent, clock for sending/queued, error for failed,
+/// pencil for a draft.
+class _SendStatusIcon extends StatelessWidget {
+  const _SendStatusIcon({required this.box});
+
+  final int box;
+
+  @override
+  Widget build(BuildContext context) {
+    final (icon, color) = switch (box) {
+      2 => (
+          Icons.check,
+          Theme.of(context).colorScheme.onSurfaceVariant,
+        ),
+      3 => (
+          Icons.edit_note,
+          Theme.of(context).colorScheme.onSurfaceVariant,
+        ),
+      4 || 6 => (
+          Icons.access_time,
+          Theme.of(context).colorScheme.onSurfaceVariant,
+        ),
+      5 => (
+          Icons.error_outline,
+          Theme.of(context).colorScheme.error,
+        ),
+      _ => (
+          Icons.circle,
+          Theme.of(context).colorScheme.onSurfaceVariant,
+        ),
+    };
+    return Icon(icon, size: 14, color: color);
   }
 }

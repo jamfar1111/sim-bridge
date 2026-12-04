@@ -21,6 +21,7 @@ import '../link/link.dart';
 import '../log/log.dart';
 import '../protocol/protocol.dart';
 import '../setup/setup.dart';
+import 'devices_view.dart';
 
 // ---------------------------------------------------------------------
 // link state
@@ -585,6 +586,83 @@ class AppModel extends ChangeNotifier implements ClientStore {
     }
   }
 
+  /// Paired devices, for the Devices screen (EasyCall parity,
+  /// review 2026-12-04 §2-5). On the Android hub side this is the
+  /// KeyStore's real list; on the iPhone side (or in demo mode)
+  /// the single peer this client knows, if any.
+  List<PairedDeviceDisplay> get pairedCentrals {
+    final service = _linkService;
+    if (service != null && !demoMode) {
+      return service.keyStore.pairedCentrals
+          .map(PairedDeviceDisplay.fromCentral)
+          .toList();
+    }
+    if (isPaired) {
+      return [
+        PairedDeviceDisplay(
+          name: peerName,
+          kind: isIphoneClient ? 'android' : 'iphone',
+        ),
+      ];
+    }
+    return const [];
+  }
+
+  /// Forgets a paired device (Devices screen). On the Android hub
+  /// side the central is removed from the KeyStore by its static
+  /// key (fingerprint + name as a fallback for displays built
+  /// without a key); on the iPhone side forgetting the only peer
+  /// unpairs. The list rebuilds from the store on the next read.
+  Future<void> forgetPairedCentral(PairedDeviceDisplay device) async {
+    final service = _linkService;
+    if (service != null && !demoMode) {
+      final key = device.staticKey;
+      if (key != null) {
+        await service.keyStore.removePairedCentral(key);
+      } else {
+        final match = service.keyStore.pairedCentrals
+            .where((c) =>
+                PairedDeviceDisplay.fromCentral(c).keyFingerprint ==
+                    device.keyFingerprint &&
+                c.name == device.name)
+            .toList();
+        if (match.isNotEmpty) {
+          await service.keyStore.removePairedCentral(
+              match.first.staticKey);
+        }
+      }
+      _syncPairedFromKeyStore();
+      notifyListeners();
+      return;
+    }
+    unpair();
+  }
+
+  /// Syncs the paired state from the Android KeyStore. The Hub
+  /// side never got [setPaired] (pairing completes in the link
+  /// service, not in the model), so without this the Link tab
+  /// would keep showing "unpaired" on Android after a pairing —
+  /// and the Devices screen would stay unreachable. Runs when the
+  /// service attaches and on every Hub refresh (a pairing that
+  /// completes while the app runs refreshes the Hub; an unpair
+  /// from the iPhone clears the list the same way).
+  void _syncPairedFromKeyStore() {
+    final service = _linkService;
+    if (service == null || demoMode) return;
+    final centrals = service.keyStore.pairedCentrals;
+    if (centrals.isEmpty) {
+      isPaired = false;
+      peerName = 'Android';
+      linkState = LinkState.unpaired;
+      return;
+    }
+    isPaired = true;
+    peerName = centrals.first.name;
+    final connected = _hub != null && _hub!.targets().isNotEmpty;
+    linkState =
+        connected ? LinkState.connected : LinkState.connecting;
+  }
+
   /// Opens a fresh pairing code on the Android phone and shows it
   /// (the QR the Link tab displays). Pairing codes live 5 minutes.
   Future<void> refreshPairingCode() async {
@@ -925,6 +1003,13 @@ class AppModel extends ChangeNotifier implements ClientStore {
       ..clear()
       ..addAll(hub.liveCalls);
     _syncCallScreenFromLive();
+    try {
+      _syncPairedFromKeyStore();
+    } catch (e) {
+      // The KeyStore is in-memory after init, so this should not
+      // happen; a failure here must never break the call sync.
+      AppLogger.w('app', 'paired sync from KeyStore failed: $e');
+    }
     notifyListeners();
   }
 
@@ -1686,7 +1771,7 @@ class AppModel extends ChangeNotifier implements ClientStore {
 
   // --- messages ------------------------------------------------------
 
-  void sendSms(String address, String body, {int? thread}) {
+  void sendSms(String address, String body, {int? thread, int? sub}) {
     if (body.trim().isEmpty) return;
     final client = _client;
     if (client != null && !demoMode) {
@@ -1712,7 +1797,7 @@ class AppModel extends ChangeNotifier implements ClientStore {
       ));
       _outbox[tempId] = (address, body, now);
       notifyListeners();
-      unawaited(client.sendSms(to: address, body: body).then((result) {
+      unawaited(client.sendSms(to: address, body: body, sub: sub).then((result) {
         final ok = result['ok'] == true;
         if (!ok) {
           _sms.removeWhere((m) => m.id == tempId);
@@ -1742,6 +1827,7 @@ class AppModel extends ChangeNotifier implements ClientStore {
       unawaited(data.sendSms(
         to: address,
         body: body,
+        sub: sub,
         localId: localId,
       ));
       return;

@@ -7,8 +7,12 @@ import 'package:material_ui/material_ui.dart';
 import 'app_model.dart';
 import 'root_view.dart';
 
-class AppModelScope extends InheritedNotifier<AppModel> {
-  const AppModelScope({
+/// Navigator key for the app shell: main.dart uses it for the
+/// once-per-launch update check, which runs outside any widget.
+final GlobalKey<NavigatorState> appNavigatorKey =
+    GlobalKey<NavigatorState>();
+
+class AppModelScope extends InheritedNotifier<AppModel> {  const AppModelScope({
     super.key,
     required super.notifier,
     required super.child,
@@ -32,10 +36,14 @@ class SimBridgeApp extends StatelessWidget {
     return AppModelScope(
       notifier: model,
       child: MaterialApp(
+        navigatorKey: appNavigatorKey,
         locale: const Locale('fa'),
         title: 'پل سیم‌کارت',
         debugShowCheckedModeBanner: false,
         theme: ThemeData(
+          // Vazirmatn (declared in pubspec.yaml) is the app font, so
+          // Persian text renders the same on Android and iOS.
+          fontFamily: 'Vazirmatn',
           colorScheme: ColorScheme.fromSeed(
             seedColor: Colors.teal,
             brightness: Brightness.dark,

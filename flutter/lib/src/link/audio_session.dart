@@ -18,10 +18,15 @@
 ///   `audio.stop` to the owner. Without a bridge (tests) the intent
 ///   is tracked but no audio flows.
 ///
-/// Codec choice follows the peer: Opus when the client lists it
-/// (16 kHz, 32 kbps), else G.711 µ-law (8 kHz). The Android phone
-/// encodes the downlink and decodes the uplink; the iPhone does the
-/// same on its side (see `ios_audio.dart`).
+/// Codec choice follows the peer: Opus when the client lists it,
+/// else G.711 µ-law (8 kHz). Opus rate follows the *audio route*
+/// ([OpusRates]): 48 kHz over LAN / far transports, 16 kHz over BLE
+/// — 48 kHz is 3x the data of 16 kHz, and a weak BLE link drops
+/// frames. The rate is announced in `audio.start` (`rate`), so the
+/// peer configures its engine from it; when the route changes
+/// mid-call (LAN up/down) the capture restarts at the new rate.
+/// The Android phone encodes the downlink and decodes the uplink;
+/// the iPhone does the same on its side (see `ios_audio.dart`).
 library;
 
 import 'dart:async';
@@ -31,6 +36,7 @@ import '../protocol/messages.dart';
 import 'ble_transport.dart';
 import 'channels.dart';
 import 'connection.dart';
+import 'lan_audio.dart';
 
 /// The platform audio path the session drives.
 ///
@@ -132,6 +138,49 @@ class AudioSession {
   /// The helper injection method (`auto` / `intercept` / ...).
   final String injectMethod;
 
+  /// The LAN audio engine, when the app attached one (wiring:
+  /// link service — the coordinator's hook). While [LanAudioLink.isUp]
+  /// the downlink goes over UDP instead of the BLE audio channel,
+  /// and the Opus rate is 48 kHz (see [_rateFor]); a failed LAN send
+  /// falls back to BLE per frame. Null = BLE only.
+  LanAudioLink? get lanAudio => _lanAudio;
+  LanAudioLink? _lanAudio;
+  StreamSubscription<LanAudioEvent>? _lanSub;
+
+  /// Attaches (or detaches, with `null`) the LAN audio engine. A
+  /// route change re-runs [reconcile] with the last inputs, so a
+  /// LAN route coming up mid-call restarts the capture at 48 kHz
+  /// and a route loss restarts it at 16 kHz over BLE.
+  void attachLanAudio(LanAudioLink? link) {
+    unawaited(_lanSub?.cancel());
+    _lanSub = null;
+    _lanAudio = link;
+    if (link != null) {
+      _lanSub = link.events.listen(
+        (event) {
+          switch (event.kind) {
+            case 'route':
+              onLanRouteChanged();
+            case 'audio':
+              final bytes = event.bytes;
+              if (bytes != null) unawaited(onLanUplink(bytes));
+          }
+        },
+        onError: (_) {},
+        cancelOnError: false,
+      );
+    }
+  }
+
+  /// The LAN audio route changed (up/down) mid-call: re-pick the
+  /// Opus rate and restart the capture when it moved. No-op before
+  /// the first [reconcile].
+  void onLanRouteChanged() {
+    final live = _lastLive;
+    if (live == null) return;
+    reconcile(live, callWantsAudio: _lastCallWantsAudio);
+  }
+
   /// Client that should have the call audio (answered / dialed / took
   /// it), `null` when there is no call.
   LinkConnection? owner;
@@ -150,6 +199,26 @@ class AudioSession {
 
   /// Whether the native path is up (helper capturing).
   bool _started = false;
+
+  /// Opus/PCMU rate the native path was started with. When the
+  /// audio route changes under a live call (LAN up/down), [_apply]
+  /// restarts the capture at the new rate.
+  int _startedRate = 0;
+
+  /// Codec the native path was started with (see [_startedRate]).
+  /// When the peer's advertised codecs change under a live call —
+  /// notably after a resume, when the audio restarts before the
+  /// peer's `sync` arrives and the session starts on the default
+  /// `pcmu`, then learns the peer has Opus — [_apply] restarts the
+  /// capture with the better codec instead of staying on µ-law.
+  String? _startedCodec;
+
+  /// The link dropped while audio was flowing and the call was
+  /// still live (see [reconcile]): the peer restarted mid-call and
+  /// the next connection must get `call.resumed` (EasyCall §2-9),
+  /// not just a fresh `audio.start`. Cleared when the resume is
+  /// sent, or when the call ends.
+  bool resumePending = false;
 
   /// Paused for a self-test (the helper is checked again after).
   bool _paused = false;
@@ -194,6 +263,8 @@ class AudioSession {
     final before = owner;
     if (owner != null && !live.contains(owner)) owner = null;
     if (!callWantsAudio) {
+      // The call ended: nothing to resume any more.
+      resumePending = false;
       // Keep a claim made a moment ago (dial in flight, answer not
       // yet active).
       if (owner != null &&
@@ -201,6 +272,10 @@ class AudioSession {
         owner = null;
       }
     } else if (owner == null) {
+      // Audio was flowing and the owner vanished while the call is
+      // still live: the link dropped mid-call, not a call end. The
+      // next connection (peer restart) gets `call.resumed`.
+      if (_started) resumePending = true;
       LinkConnection? best;
       for (final c in live) {
         if (best == null || c.lastAction.isAfter(best.lastAction)) {
@@ -244,16 +319,53 @@ class AudioSession {
     target = running ? owner : null;
   }
 
+  /// Answers a peer's `call.resume` request (sent after a short
+  /// link drop mid-call): re-claims the audio for [c] when
+  /// [wantsAudio], renegotiates the route, and replies `call.resumed`
+  /// with the audio flag the peer should act on. Wiring: the Hub's
+  /// dispatch for `CallResume.request` (the coordinator's hook) —
+  /// the audio flag is true only when the call still wants audio
+  /// and this session is running it to [c] after the reconcile.
+  /// [live] is the Hub's current targets; it defaults to the last
+  /// reconcile's list (which is stale — empty — right after a drop,
+  /// so the Hub should pass its fresh targets).
+  ///
+  /// `wantsAudio: false` does NOT refuse audio: it means the peer's
+  /// call is not currently its audio call (e.g. it was answered on
+  /// the Android phone), so the reply says audio `0` — no
+  /// *continuing* audio — but the standing ownership rule may still
+  /// start a fresh audio path to [c] (a new `audio.start` follows),
+  /// exactly like EasyCall's `resumeCall`, which calls `startAudio`
+  /// when no audio call is active. A peer that truly wants no audio
+  /// declines by not claiming the call (`call.take` is the claim).
+  void resumeCall(
+    LinkConnection c, {
+    required bool wantsAudio,
+    required bool callWantsAudio,
+    List<LinkConnection>? live,
+  }) {
+    if (wantsAudio) claim(c);
+    reconcile(live ?? _lastLive ?? [c], callWantsAudio: callWantsAudio);
+    c.sendUrgent(Message(
+      CallResume.resumed,
+      b: CallResume.resumedBody(audio: wantsAudio && running),
+    ));
+    resumePending = false;
+  }
+
   /// Stops the native path entirely (service shutdown). The intent
   /// (`owner` / `running`) is left alone; callers clear it through
   /// [reconcile].
   Future<void> shutdown() async {
+    resumePending = false;
     if (_started) await _stopNative(sendStop: true);
   }
 
   void dispose() {
     unawaited(_downlinkSub?.cancel());
     _downlinkSub = null;
+    unawaited(_lanSub?.cancel());
+    _lanSub = null;
   }
 
   /// Drives the native path to match the intent. Serialised: a
@@ -267,11 +379,25 @@ class AudioSession {
     try {
       final t = target;
       if (running && t != null && t.isUp) {
+        final codecName = _codecFor(t);
+        final rate = _rateFor(codecName, t);
         if (_started && _announcedTarget == t) {
-          // Already flowing to the right client: keep the mic muted
-          // and the link fast.
-          _muteLocalMic(true);
-          _tune(t, high: true);
+          if (codecName != _startedCodec || rate != _startedRate) {
+            // The codec or rate for this client changed under a live
+            // call: the peer's `sync` arrived after the audio
+            // started (resume), or the LAN route came up / went
+            // down. Restart the capture at the new settings and
+            // re-announce, instead of streaming 16 kHz frames into
+            // a 48 kHz decoder, or µ-law into an Opus decoder (or
+            // the reverse).
+            await _stopNative(sendStop: false);
+            await _start(t);
+          } else {
+            // Already flowing to the right client: keep the mic muted
+            // and the link fast.
+            _muteLocalMic(true);
+            _tune(t, high: true);
+          }
         } else if (_started) {
           await _retarget(t);
         } else {
@@ -292,7 +418,18 @@ class AudioSession {
   String _codecFor(LinkConnection c) =>
       c.codecs.contains('opus') ? 'opus' : 'pcmu';
 
-  int _rateFor(String codecName) => codecName == 'opus' ? 16000 : 8000;
+  /// Opus/PCMU sample rate for [c]. The rate follows the *audio*
+  /// route, not the codec alone: 48 kHz when the audio leaves the
+  /// phone over LAN ([LanAudioLink.isUp]) or any non-BLE transport
+  /// (far mode), 16 kHz over BLE — 48 kHz is 3x the data of 16 kHz
+  /// and a weak BLE link drops frames. Announced in `audio.start`
+  /// (`rate`): that message is the negotiation point, and the peer
+  /// configures its engine from it. G.711 µ-law is always 8 kHz.
+  int _rateFor(String codecName, LinkConnection c) {
+    if (codecName != 'opus') return 8000;
+    if (_lanAudio?.isUp == true) return OpusRates.lan;
+    return transportIsBle(c.transport) ? OpusRates.ble : OpusRates.lan;
+  }
 
   int _codecId(String codecName) =>
       codecName == 'opus' ? AudioFrame.opus : AudioFrame.pcmu;
@@ -306,13 +443,15 @@ class AudioSession {
     final state = await b.ensureHelperRunning();
     if (state == null) return;
     final codecName = _codecFor(c);
-    final rate = _rateFor(codecName);
+    final rate = _rateFor(codecName, c);
     codec = codecName;
     _seq = 0;
     _lastUpSeq = -1;
     _backwards = 0;
     uplinkMuted = false;
     _started = true;
+    _startedRate = rate;
+    _startedCodec = codecName;
     _announcedTarget = c;
     _downlinkSub?.cancel();
     _downlinkSub = b.downlink.listen(
@@ -321,6 +460,16 @@ class AudioSession {
       cancelOnError: false,
     );
     await b.startCapture(rate: rate, method: 'auto', inject: injectMethod);
+    // A resume, not a new call: the peer restarted mid-call and this
+    // is the replacement connection. Tell it first, so its call
+    // screen stays up instead of treating the drop as a call end.
+    if (resumePending) {
+      resumePending = false;
+      c.sendUrgent(Message(
+        CallResume.resumed,
+        b: CallResume.resumedBody(audio: true),
+      ));
+    }
     c.sendUrgent(Message(MessageType.audioStart, b: {
       'codec': codecName,
       'rate': rate,
@@ -333,10 +482,20 @@ class AudioSession {
   }
 
   /// Moves running call audio to another client; the helper (and the
-  /// Android phone's muting) keep running.
+  /// Android phone's muting) keep running — unless the new client
+  /// wants another rate (BLE ↔ LAN), in which case the capture
+  /// restarts at that rate: the helper captures at one rate, and
+  /// announcing 48 kHz while capturing 16 kHz would corrupt the
+  /// peer's decoder.
   Future<void> _retarget(LinkConnection c) async {
-    final old = _announcedTarget;
     final codecName = _codecFor(c);
+    final rate = _rateFor(codecName, c);
+    if (rate != _startedRate) {
+      await _stopNative(sendStop: true);
+      await _start(c);
+      return;
+    }
+    final old = _announcedTarget;
     codec = codecName;
     _seq = 0;
     _lastUpSeq = -1;
@@ -347,7 +506,7 @@ class AudioSession {
     if (old != null) _tune(old, high: false);
     c.sendUrgent(Message(MessageType.audioStart, b: {
       'codec': codecName,
-      'rate': _rateFor(codecName),
+      'rate': rate,
       'ms': 20,
       'up': true,
       'bitrate': codecName == 'opus' ? 32000 : 64000,
@@ -358,6 +517,8 @@ class AudioSession {
   Future<void> _stopNative({required bool sendStop}) async {
     if (!_started) return;
     _started = false;
+    _startedRate = 0;
+    _startedCodec = null;
     await _downlinkSub?.cancel();
     _downlinkSub = null;
     final b = bridge;
@@ -388,6 +549,9 @@ class AudioSession {
   }
 
   /// Downlink PCM from the helper: encode and send to the owner.
+  /// Over LAN ([LanAudioLink.isUp]) the frame goes over UDP; a
+  /// failed LAN send falls back to the BLE audio channel per frame,
+  /// so a route flapping mid-call costs one frame, not the call.
   Future<void> _onDownlink(List<int> pcmBytes) async {
     final b = bridge;
     final t = target;
@@ -400,6 +564,12 @@ class AudioSession {
       final audioFrame = AudioFrame(_codecId(codecName), _seq, frame);
       _seq = (_seq + 1) & 0xffff;
       downFrames++;
+      final lan = _lanAudio;
+      if (lan != null && lan.isUp) {
+        final sent =
+            await lan.sendAudio(audioFrame.encoded()).catchError((_) => false);
+        if (sent) continue;
+      }
       t.sendAudio(audioFrame.encoded());
     }
   }
@@ -408,9 +578,23 @@ class AudioSession {
   /// call. Frames from other clients are ignored (the Hub only
   /// forwards the owner's).
   Future<void> onUplink(LinkConnection c, List<int> payload) async {
+    if (c != target) return;
+    await _onUplinkFrame(payload);
+  }
+
+  /// An audio frame that arrived over LAN (not the BLE control link):
+  /// the same decode/inject path as [onUplink], without a connection
+  /// to check — the native LAN layer already authenticated the
+  /// datagram (sealed with the session key) and the route only
+  /// exists while the link is up.
+  Future<void> onLanUplink(List<int> payload) async {
+    await _onUplinkFrame(payload);
+  }
+
+  Future<void> _onUplinkFrame(List<int> payload) async {
     final b = bridge;
     final codecName = codec;
-    if (b == null || c != target || codecName == null || !_started) return;
+    if (b == null || codecName == null || !_started) return;
     final frame = AudioFrame.parse(payload);
     if (frame == null || frame.codec != _codecId(codecName)) return;
     // A gap in the sequence (frames dropped for lateness): conceal

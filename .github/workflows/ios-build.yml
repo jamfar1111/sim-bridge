@@ -17,6 +17,14 @@ on:
 jobs:
   build-ios:
     runs-on: macos-15
+    # SLSA build provenance for the unsigned IPA (mirrors EasyCall's
+    # ios-ipa.yml): anyone can verify the artifact came from this
+    # workflow run. Needs id-token + attestations on top of the
+    # default read-only contents permission.
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     defaults:
       run:
         working-directory: flutter
@@ -51,3 +59,8 @@ jobs:
         with:
           name: sim-bridge-unsigned-ipa
           path: flutter/sim-bridge-unsigned.ipa
+
+      - name: Attest unsigned IPA
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: 'flutter/sim-bridge-unsigned.ipa'

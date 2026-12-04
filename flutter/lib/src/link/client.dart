@@ -22,6 +22,7 @@ import 'ble_transport.dart';
 import 'callkit.dart';
 import 'connection.dart';
 import 'ios_audio.dart';
+import 'lan_audio.dart';
 import 'transport.dart';
 
 /// The app data the client applies incoming link data to.
@@ -157,11 +158,71 @@ class LinkClient implements ConnectionListener {
   }) {
     _capturedSub = audioSink.captured.listen(
       (frame) {
-        _connection?.sendAudio(frame.encoded());
+        unawaited(_sendCaptured(frame));
       },
       onError: (_) {},
       cancelOnError: false,
     );
+  }
+
+  /// Sends one captured microphone frame: over LAN while the route
+  /// is up, else over the BLE audio channel (the Hub falls back
+  /// per frame the same way, so a flapping route costs one frame).
+  Future<void> _sendCaptured(AudioFrame frame) async {
+    final lan = lanAudio;
+    if (lan != null && lan.isUp) {
+      final sent =
+          await lan.sendAudio(frame.encoded()).catchError((_) => false);
+      if (sent) return;
+    }
+    _connection?.sendAudio(frame.encoded());
+  }
+
+  /// Subscribes to the LAN link's incoming audio (once): frames
+  /// that arrive over UDP go to the audio sink, like the BLE audio
+  /// channel's do in [onAudio]. Without this the Hub's LAN
+  /// downlink would have nobody listening and the call would go
+  /// silent as soon as the route came up.
+  void _subscribeLanAudio() {
+    final lan = lanAudio;
+    if (lan == null || _lanSub != null) return;
+    _lanSub = lan.events.listen(
+      (event) {
+        if (event.kind != 'audio') return;
+        // Route events need no client-side action: the Hub drives
+        // the rate through `audio.start` when the route changes.
+        final bytes = event.bytes;
+        if (bytes == null) return;
+        final frame = AudioFrame.parse(bytes);
+        if (frame == null) return;
+        unawaited(audioSink
+            .playFrame(
+                codec: frame.codec, seq: frame.seq, payload: frame.payload)
+            .catchError((_) {}));
+      },
+      onError: (_) {},
+      cancelOnError: false,
+    );
+  }
+
+  /// Answers a `lan.offer` from the Android phone (the listener):
+  /// connects the UDP engine to it, then sends `lan.answer` so the
+  /// listener knows this side is ready. The answer echoes the
+  /// received offer back: the listener only needs readiness + the
+  /// key echo (the connector's own hosts in the answer are for the
+  /// currently unused reverse direction), and this side cannot
+  /// produce its own offer — iOS `listen` is unimplemented, and
+  /// calling `listen` after `connect` would replace the engine
+  /// that just connected.
+  Future<void> _onLanOffer(LinkConnection c, LanAudioOffer offer) async {
+    final link = lanAudio ??= LanAudioLink();
+    final connected = await link.connect(offer);
+    if (!connected) {
+      AppLogger.w('client', 'LAN audio connect failed');
+      return;
+    }
+    _subscribeLanAudio();
+    c.send(Message(LanAudioMessage.answer, b: offer.toJson()));
   }
 
   /// Creates a transport for each (re)connect attempt. Mutable: the
@@ -174,6 +235,13 @@ class LinkClient implements ConnectionListener {
 
   /// The native audio engine.
   final ClientAudioSink audioSink;
+
+  /// LAN audio (near mode): the UDP engine for the `lan.offer` /
+  /// `lan.answer` exchange. The iPhone is the connector — it
+  /// connects to the Android phone's offer. Injected in tests;
+  /// created on demand otherwise (a missing plugin degrades to
+  /// BLE-only, like [LanAudioLink] itself).
+  LanAudioLink? lanAudio;
 
   /// Where incoming data is applied. Set before [start].
   ClientStore? store;
@@ -209,6 +277,7 @@ class LinkClient implements ConnectionListener {
 
   List<int>? _peerStatic;
   List<int>? _pairToken;
+  List<int>? _rekeyNext;
   String? _peerName;
   ReconnectingLink? _link;
 
@@ -218,13 +287,29 @@ class LinkClient implements ConnectionListener {
   /// right after, so a later read returns `null`.
   List<int>? get pairToken => _pairToken;
 
+  /// The rotated pairing secret ("next key", protocol §6) derived
+  /// from the pairing token at [pair] time. The caller may persist
+  /// it with the peer ([KeyStore.savePeer]); the client itself sends
+  /// `"rekey": "1"` in every `sync` while it holds one, asking the
+  /// peripheral to replace the pairing secret with this key. Cleared
+  /// by [unpair] (and by a failed pairing). `null` when this client
+  /// resumed a pairing from storage instead of scanning a QR code.
+  List<int>? get pairNextKey => _rekeyNext;
+
   /// Set when the link is closed deliberately (unpair / stop): the
   /// close is not a loss, so the store is not told the link was
   /// lost. Cleared when a new link starts.
   bool _closedByUs = false;
   StreamSubscription<AudioFrame>? _capturedSub;
+  StreamSubscription<LanAudioEvent>? _lanSub;
   Timer? _pingTimer;
   int _nextId = 1;
+
+  /// Call audio was flowing to this iPhone when the link dropped:
+  /// the next (re)connect asks the Hub to resume it (`call.resume`,
+  /// see [onEstablished]). Set by `audio.start` / `audio.stop`;
+  /// cleared by [stop] (a deliberate close is not a drop).
+  bool _audioActive = false;
 
   /// A pairing attempt is in flight (set by [pair], cleared by a
   /// successful handshake or by [_failPair]).
@@ -275,13 +360,21 @@ class LinkClient implements ConnectionListener {
     AppLogger.i('client', 'connect loop start');
     _closedByUs = false;
     unawaited(refreshCodecs());
-    final token = _pairToken;
+    // The pairing token is read fresh on EVERY connection attempt:
+    // after the first pair `onEstablished` clears `_pairToken`, so
+    // reconnects send a resume HELLO (token null). Capturing the
+    // token once here used to make every reconnect look like a fresh
+    // pairing (`newlyPaired == true`): the `call.resume` branch in
+    // `onEstablished` never ran, and once the peripheral closed
+    // pairing after its 10-minute HELLO-repeat grace the reconnect
+    // failed with `pairingClosed`. A failed first attempt keeps the
+    // token set, so the retry still pairs.
     _link = ReconnectingLink(
       transportFactory: transportFactory,
       connectionFactory: (t) => CentralConnection(
         t,
         this,
-        CentralKeys(staticKey: ownKey, peerStatic: peer, token: token),
+        CentralKeys(staticKey: ownKey, peerStatic: peer, token: _pairToken),
       ),
       listener: this,
     );
@@ -300,6 +393,7 @@ class LinkClient implements ConnectionListener {
     _pairTimer = null;
     _pingTimer?.cancel();
     _pingTimer = null;
+    _audioActive = false;
     _link?.stop();
     _link = null;
     unawaited(audioSink.stopAudio().catchError((_) {}));
@@ -321,6 +415,8 @@ class LinkClient implements ConnectionListener {
     stop();
     unawaited(_capturedSub?.cancel());
     _capturedSub = null;
+    unawaited(_lanSub?.cancel());
+    _lanSub = null;
   }
 
   /// Pairs with the Android phone from a scanned QR code: connects
@@ -333,6 +429,10 @@ class LinkClient implements ConnectionListener {
     AppLogger.i('client', 'pairing with ${code.deviceName}');
     _peerStatic = code.peripheralKey;
     _pairToken = code.token;
+    // Key rotation (protocol §6): the `next` key is derived from
+    // the QR token now, so the first `sync` after the handshake can
+    // ask the peripheral to retire the token.
+    _rekeyNext = KeySchedule.deriveNext(code.token);
     _peerName = code.deviceName;
     _link?.stop();
     _link = null;
@@ -354,6 +454,7 @@ class LinkClient implements ConnectionListener {
     AppLogger.w('client', 'pairing failed: $reason');
     _peerStatic = null;
     _pairToken = null;
+    _rekeyNext = null;
     _peerName = null;
     stop();
     onPairFailed?.call(reason);
@@ -406,6 +507,7 @@ class LinkClient implements ConnectionListener {
     // queued); only the link close waits, so it goes out first.
     _peerStatic = null;
     _pairToken = null;
+    _rekeyNext = null;
     _peerName = null;
     Future<void>.delayed(const Duration(milliseconds: 300), () {
       stop();
@@ -461,6 +563,11 @@ class LinkClient implements ConnectionListener {
     final client = <String, dynamic>{
       'kind': 'iphone',
       'name': clientName,
+      // LAN audio (near mode, UDP on Wi-Fi with BLE fallback): this
+      // side can do the `lan.offer` / `lan.answer` exchange. The
+      // Hub records it per connection and only offers LAN audio to
+      // a peer that announced it.
+      LanAudioCapability.key: LanAudioCapability.value,
     };
     final key = barkKey ?? s?.barkKey;
     if (key != null && key.isNotEmpty) client['barkKey'] = key;
@@ -472,6 +579,12 @@ class LinkClient implements ConnectionListener {
       // startup — not the old hardcoded `['opus', 'pcmu']`.
       'codecs': _codecs,
       'client': client,
+      // Key rotation (protocol §6): ask the peripheral to replace
+      // the pairing secret with the derived `next` key, so a copied
+      // QR stops working. Sent on every `sync` while this client
+      // holds a `next` key; the peripheral rotates at most once per
+      // pairing, so repeats are harmless.
+      'rekey': ?(_rekeyNext != null ? '1' : null),
     }));
   }
 
@@ -669,6 +782,15 @@ class LinkClient implements ConnectionListener {
       _connection?.send(const Message(MessageType.ping));
     });
     sendSync();
+    // The link dropped mid-call and came back (not a fresh pairing):
+    // ask the Hub to renegotiate the audio onto this connection
+    // (`call.resume` → `call.resumed`, see `CallResume`). Only
+    // when audio was flowing here before the drop — otherwise the
+    // Hub would claim audio for a call this side never had.
+    if (!newlyPaired && _audioActive) {
+      _connection?.sendUrgent(Message(CallResume.request,
+          b: CallResume.requestBody(wantsAudio: true)));
+    }
     // Reads queued while offline go out after the sync, so the
     // Android phone applies them on the fresh state.
     if (_pendingReadSms.isNotEmpty) {
@@ -768,13 +890,26 @@ class LinkClient implements ConnectionListener {
         final codec = m.b['codec'] as String? ?? 'opus';
         final rate = (m.b['rate'] as num?)?.toInt() ?? 16000;
         final bitrate = (m.b['bitrate'] as num?)?.toInt();
+        _audioActive = true;
         unawaited(audioSink
             .startAudio(codec: codec, rate: rate, bitrate: bitrate)
             .catchError((_) {}));
         s?.applyAudioStarted(codec: codec, rate: rate);
       case MessageType.audioStop:
+        _audioActive = false;
         unawaited(audioSink.stopAudio().catchError((_) {}));
         s?.applyAudioStopped();
+      case LanAudioMessage.offer:
+        // The Android phone (listener) offers its UDP route: connect
+        // to it and answer, so call audio can move off BLE.
+        final offer = LanAudioOffer.fromJson(m.b);
+        if (offer != null) unawaited(_onLanOffer(c, offer));
+      case CallResume.resumed:
+        // The Hub's answer to our `call.resume` (or its proactive
+        // resume onto a replacement connection): the renegotiated
+        // `audio.start` that follows is the operative message — the
+        // audio flag here needs no client-side action.
+        break;
       case MessageType.netState:
         _completePending(m.re, m.b);
         s?.applyNetState(m.b);

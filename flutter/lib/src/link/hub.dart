@@ -13,11 +13,14 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 
 import '../bark/bark.dart';
 import '../log/log.dart';
+import '../protocol/audio.dart';
+import '../protocol/bytes.dart';
 import '../protocol/messages.dart';
 import 'audio_session.dart';
 import 'callkit.dart';
 import 'channels.dart';
 import 'connection.dart';
+import 'lan_audio.dart';
 import 'transport.dart';
 
 /// The phone-side data and actions the Hub routes to.
@@ -240,6 +243,12 @@ class Hub implements ConnectionListener {
   /// persist the central (KeyStore) and close pairing.
   void Function(LinkConnection c)? onPaired;
 
+  /// Called when an authenticated `sync` carries `"rekey": "1"`
+  /// (protocol §6): the peer asks for its pairing secret to be
+  /// rotated to the derived `next` key, so a copied QR stops
+  /// working. The service rotates the secret for [LinkConnection.peerKey].
+  void Function(List<int> peerKey)? onRekey;
+
   /// Called when a session comes up / goes down, so the service can
   /// drive the LE lifecycle (setLinked / holdLe / releaseLe). Fired
   /// for every session, paired or not.
@@ -338,6 +347,15 @@ class Hub implements ConnectionListener {
 
   final Map<int, _PendingSms> _smsRequests = {};
 
+  /// LAN audio offers sent per connection (listener side): the
+  /// offer's key, so a `lan.answer` can be checked against it.
+  /// Entries are dropped when the connection closes.
+  final Map<LinkConnection, LanAudioOffer> _lanOffers = {};
+
+  /// Connections with a `lan.offer` in flight: two quick re-`sync`s
+  /// must not bind two sockets and send two offers.
+  final Set<LinkConnection> _lanOfferPending = {};
+
   /// Next SMS local id (monotonic, never reused while the Hub lives).
   int _nextSmsLocalId = 1;
   final Map<String, DateTime> _endedSent = {};
@@ -431,6 +449,8 @@ class Hub implements ConnectionListener {
   @override
   void onClosed(LinkConnection c) {
     AppLogger.i('hub', 'session closed');
+    _lanOffers.remove(c);
+    _lanOfferPending.remove(c);
     if (conns.remove(c)) {
       audio.reconcile(targets(), callWantsAudio: _callWantsAudio());
       refresh();
@@ -548,6 +568,16 @@ class Hub implements ConnectionListener {
         if (codecs is List) {
           c.codecs = codecs.map((e) => e.toString()).toList();
         }
+        // Key rotation (protocol §6): the central's first
+        // authenticated `sync` carries `"rekey": "1"`, asking this
+        // side to replace the pairing secret with the derived `next`
+        // key. Rotation is idempotent in the store, so a repeated
+        // flag (the central sends it on every `sync` while it holds
+        // a `next` key) is harmless.
+        if (m.b['rekey'] == '1') {
+          final key = c.peerKey;
+          if (key != null) onRekey?.call(key);
+        }
         final client = m.b['client'];
         if (client is Map<String, dynamic>) {
           c.kind = client['kind'] as String? ?? c.kind;
@@ -561,8 +591,18 @@ class Hub implements ConnectionListener {
             c.barkKey = barkKey;
             farWake?.setDeviceKey(barkKey);
           }
+          // LAN audio capability (near mode): the peer can do the
+          // UDP offer exchange. Recorded per connection; the offer
+          // goes out once the audio session has a LAN engine
+          // attached (see [_maybeOfferLanAudio]).
+          c.lanAudio = client[LanAudioCapability.key] ==
+              LanAudioCapability.value;
           refresh();
         }
+        // The offer exchange runs after the session is up and the
+        // peer announced LAN audio — not at session-up, where the
+        // flag has not arrived yet.
+        unawaited(_maybeOfferLanAudio(c));
         _run(c, m, () => sync(
               c,
               smsSince: (m.b['sms'] as num?)?.toInt() ?? 0,
@@ -616,6 +656,38 @@ class Hub implements ConnectionListener {
         }
       case MessageType.callDial:
         _run(c, m, () => _dial(c, m));
+      case CallResume.request:
+        // The peer restarted mid-call and asks for its audio back
+        // on this connection (see `CallResume`): re-claim, and
+        // answer `call.resumed` with the audio flag the peer
+        // should act on.
+        audio.resumeCall(
+          c,
+          wantsAudio: CallResume.audioFlag(m.b),
+          callWantsAudio: _callWantsAudio(),
+          live: targets(),
+        );
+      case LanAudioMessage.offer:
+        // Not this side's role (the Hub listens, the peer
+        // connects) — but a peer may offer first anyway (e.g. two
+        // hubs in tests): connect the attached engine and answer
+        // with the echo, like the client does.
+        final offer = LanAudioOffer.fromJson(m.b);
+        if (offer != null) unawaited(_onLanOffer(c, offer));
+      case LanAudioMessage.answer:
+        // The connector connected to our offer and is probing: the
+        // key echo proves it received the offer. The route itself
+        // is confirmed by the probes, not by this message.
+        final answer = LanAudioOffer.fromJson(m.b);
+        final offered = _lanOffers[c];
+        if (answer != null &&
+            offered != null &&
+            bytesEqual(answer.key, offered.key)) {
+          c.lanAnswered = true;
+          AppLogger.i('hub', 'LAN audio answer from ${c.name}');
+        } else {
+          AppLogger.w('hub', 'LAN audio answer rejected (bad key)');
+        }
       case MessageType.netGet:
       case MessageType.netSet:
         _run(c, m, () => _net(c, m));
@@ -632,6 +704,43 @@ class Hub implements ConnectionListener {
         // Unknown types are ignored.
         break;
     }
+  }
+
+  /// Offers LAN audio to a peer that announced it (its `sync`
+  /// carried `'lan_audio': '1'`): binds the UDP socket through the
+  /// audio session's attached [LanAudioLink] and sends the offer
+  /// over the sealed control channel. Once per connection — a
+  /// re-`sync` from the same peer must not re-bind the socket and
+  /// rotate the key. A missing engine (no link attached, or no
+  /// Wi-Fi socket) leaves audio on BLE.
+  Future<void> _maybeOfferLanAudio(LinkConnection c) async {
+    if (!c.lanAudio) return;
+    final lan = audio.lanAudio;
+    if (lan == null ||
+        _lanOffers.containsKey(c) ||
+        !_lanOfferPending.add(c)) {
+      return;
+    }
+    final offer = await lan.listen();
+    _lanOfferPending.remove(c);
+    if (offer == null) return;
+    _lanOffers[c] = offer;
+    c.send(Message(LanAudioMessage.offer, b: offer.toJson()));
+  }
+
+  /// Answers a peer's `lan.offer` with the attached engine (the
+  /// connector role — see [LinkClient._onLanOffer], same echo
+  /// rule): connect, then send `lan.answer` with the offer echoed
+  /// back, so the listener knows this side is ready.
+  Future<void> _onLanOffer(LinkConnection c, LanAudioOffer offer) async {
+    final lan = audio.lanAudio;
+    if (lan == null) return;
+    final connected = await lan.connect(offer);
+    if (!connected) {
+      AppLogger.w('hub', 'LAN audio connect failed');
+      return;
+    }
+    c.send(Message(LanAudioMessage.answer, b: offer.toJson()));
   }
 
   /// Runs one fire-and-forget handler: an asynchronous failure is

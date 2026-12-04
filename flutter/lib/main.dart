@@ -10,10 +10,7 @@ import 'src/link/link.dart';
 import 'src/log/log.dart';
 import 'src/setup/setup.dart';
 import 'src/ui/ui.dart';
-
-/// App version, for the first log line (kept in sync with
-/// pubspec.yaml).
-const String kAppVersion = '1.0.0+1';
+import 'src/update/update_checker.dart';
 
 /// Real wiring, per platform. Demo mode is only the fallback when
 /// setup fails (with a visible error), so the app still opens.
@@ -81,6 +78,14 @@ Future<void> _run() async {
     model.fail('راه‌اندازی پیوند ناموفق بود؛ حالت نمایشی فعال شد.');
   }
   runApp(SimBridgeApp(model: model));
+  // Once-per-launch update check (item 11): fetches version.json
+  // from the public repo and shows the update dialog only when a
+  // newer release is published. Silent on failure and when the app
+  // is already current, so a launch never stalls on it.
+  WidgetsBinding.instance.addPostFrameCallback((_) {
+    final context = appNavigatorKey.currentContext;
+    if (context != null) unawaited(checkForUpdates(context));
+  });
   // Deep links (`simbridge://call?cid=…` / `simbridge://sms?thread=…`
   // from a tapped Bark alert): route them to the call screen / thread.
   unawaited(DeepLinkHandler(model).start());
@@ -112,8 +117,12 @@ Future<void> _wireIOS(AppModel model) async {
   client.onPaired = () {
     final key = client.peerStaticKey;
     if (key != null) {
-      unawaited(
-          keyStore.savePeer(key, client.peerName ?? 'Android'));
+      // Key rotation (protocol §6): the derived `next` key is
+      // stored with the peer, so this central keeps the secret the
+      // peripheral rotates to — across restarts, not just until
+      // the next launch forgets it.
+      unawaited(keyStore.savePeer(key, client.peerName ?? 'Android',
+          nextKey: client.pairNextKey));
     }
     // The pairing token seeds the signalling HMAC key (finding N6);
     // it is read here, before the client clears it.
