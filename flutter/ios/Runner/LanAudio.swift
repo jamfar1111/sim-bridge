@@ -407,9 +407,12 @@ final class LanAudioPlugin: NSObject, FlutterPlugin {
         }
     }
 
+    // MainActor: LanAudio is @MainActor, so close() may only be
+    // called from a MainActor-isolated context. All callers are
+    // handle's `Task { @MainActor in }` blocks; the annotation makes
+    // that a compile-time guarantee instead of a comment.
+    @MainActor
     private func stopEngine() {
-        // Called from MainActor-isolated contexts only (handle's
-        // Tasks and the engine's own callbacks).
         engine?.close()
         engine = nil
         emitRoute(false)
