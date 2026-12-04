@@ -18,6 +18,7 @@
 		5B1DB0040000000000000004 /* Playout.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5B1DC0040000000000000004 /* Playout.swift */; };
 		5B1DB0050000000000000005 /* SimBridgePlugins.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5B1DC0050000000000000005 /* SimBridgePlugins.swift */; };
 		5B1DB0070000000000000007 /* LanAudio.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5B1DC0070000000000000007 /* LanAudio.swift */; };
+		5B1DB0080000000000000008 /* AudioTest.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5B1DC0080000000000000008 /* AudioTest.swift */; };
 		78A318202AECB46A00862997 /* FlutterGeneratedPluginSwiftPackage in Frameworks */ = {isa = PBXBuildFile; productRef = 78A3181F2AECB46A00862997 /* FlutterGeneratedPluginSwiftPackage */; };
 		97C146FC1CF9000F007C117D /* Main.storyboard in Resources */ = {isa = PBXBuildFile; fileRef = 97C146FA1CF9000F007C117D /* Main.storyboard */; };
 		97C146FE1CF9000F007C117D /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 97C146FD1CF9000F007C117D /* Assets.xcassets */; };
@@ -62,6 +63,7 @@
 		5B1DC0040000000000000004 /* Playout.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Playout.swift; sourceTree = "<group>"; };
 		5B1DC0050000000000000005 /* SimBridgePlugins.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SimBridgePlugins.swift; sourceTree = "<group>"; };
 		5B1DC0070000000000000007 /* LanAudio.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LanAudio.swift; sourceTree = "<group>"; };
+		5B1DC0080000000000000008 /* AudioTest.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AudioTest.swift; sourceTree = "<group>"; };
 		5B1DC0060000000000000006 /* Runner.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = Runner.entitlements; sourceTree = "<group>"; };
 		78E0A7A72DC9AD7400C4905E /* FlutterGeneratedPluginSwiftPackage */ = {isa = PBXFileReference; lastKnownFileType = wrapper; name = FlutterGeneratedPluginSwiftPackage; path = Flutter/ephemeral/Packages/FlutterGeneratedPluginSwiftPackage; sourceTree = "<group>"; };
 		7AFA3C8E1D35360C0083082E /* Release.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; name = Release.xcconfig; path = Flutter/Release.xcconfig; sourceTree = "<group>"; };
@@ -142,6 +144,7 @@
 				5B1DC0040000000000000004 /* Playout.swift */,
 				5B1DC0050000000000000005 /* SimBridgePlugins.swift */,
 				5B1DC0070000000000000007 /* LanAudio.swift */,
+				5B1DC0080000000000000008 /* AudioTest.swift */,
 				5B1DC0060000000000000006 /* Runner.entitlements */,
 				74858FAD1ED2DC5600515810 /* Runner-Bridging-Header.h */,
 			);
@@ -310,6 +313,7 @@
 				5B1DB0040000000000000004 /* Playout.swift in Sources */,
 				5B1DB0050000000000000005 /* SimBridgePlugins.swift in Sources */,
 				5B1DB0070000000000000007 /* LanAudio.swift in Sources */,
+				5B1DB0080000000000000008 /* AudioTest.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
